@@ -115,6 +115,23 @@ Mode webhook dan polling tidak bisa jalan bersamaan untuk bot yang sama;
 webhook yang terakhir diaktifkan yang dipakai Telegram. Outlook otomatis
 berjadwal hanya ada di mode polling.
 
+## Deploy gratis di Render (Free Web Service)
+
+1. Di Render: **New → Web Service**, hubungkan repo ini.
+2. Runtime Python, plan **Free**, build command
+   `pip install -r requirements.txt`, start command `python3 bot_web.py`
+   (atau pakai blueprint `render.yaml` yang sudah ada di repo).
+3. Isi environment variable `TELEGRAM_BOT_TOKEN` dan `WEBHOOK_SECRET`.
+4. Deploy, lalu buka `https://<nama-service>.onrender.com/api/setup`,
+   masukkan `WEBHOOK_SECRET`, submit.
+5. Tes di Telegram: `/start`, lalu `/outlook`.
+
+Catatan: Free Web Service Render tidur setelah 15 menit tanpa traffic dan
+bangun sekitar 1 menit saat ada request, jadi pesan pertama setelah tidur
+bisa lambat. Biar tetap bangun, ping alamat `/` tiap 10 menit memakai
+layanan cron gratis (mis. cron-job.org); satu service yang bangun terus
+memakai sekitar 720–744 dari 750 jam gratis per bulan.
+
 ## Tes
 
 ```bash
