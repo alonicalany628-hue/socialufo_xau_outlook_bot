@@ -14,6 +14,10 @@
 // - DATA_PROVIDER      : opsional; auto|biquote|twelvedata|binance
 // - ALLOWED_CHAT_IDS   : opsional; daftar chat ID dipisah koma. Default hanya
 //                        grup Social UFO (-1004472412247).
+// - BOT_USERNAME       : opsional; username bot tanpa @. Default
+//                        outlook_bysocialufo_bot. Perintah berbentuk
+//                        /outlook@BotLain diabaikan supaya tidak spam /
+//                        bentrok dengan bot lain di grup.
 //
 // Route: GET / (health), POST /webhook, GET+POST /setup.
 // Jangan tulis token/secret langsung di kode ini.
@@ -31,6 +35,14 @@ const STYLES = {
 };
 const GROUP_LINK = "https://t.me/soocialufodisc";
 const DEFAULT_ALLOWED_CHAT_IDS = ["-1004472412247"];
+const DEFAULT_BOT_USERNAME = "outlook_bysocialufo_bot";
+// Satu-satunya perintah yang boleh memicu bot. Di luar daftar ini bot diam
+// total (teks biasa, perintah tak dikenal, perintah untuk bot lain,
+// stiker/foto/pesan layanan) supaya tidak spam di grup.
+const BOT_COMMANDS = new Set([
+  "/start", "/menu", "/help", "/ping", "/echo", "/id",
+  "/outlook", "/xau", "/gold", "/scalping", "/intraday", "/swing", "/lot",
+]);
 
 // ---------------------------------------------------------------------------
 // Util format
@@ -1450,12 +1462,33 @@ const ABOUT_TEXT =
   "dengan filter risk:reward minimal 1:2.\n\n" +
   "Ketik /outlook untuk analisis terbaru.";
 
-export function buildReply(text, firstName = "teman", userId = null, chatId = null) {
+// Parse perintah milik bot ini saja. Mengembalikan { command, argument }
+// atau null bila pesan harus diabaikan diam-diam: teks biasa, perintah tak
+// dikenal, atau perintah yang ditujukan ke bot lain (/outlook@BotLain).
+// Perintah polos (/outlook) dan yang ditujukan ke bot ini
+// (/outlook@outlook_bysocialufo_bot, tidak peka huruf besar/kecil) diterima.
+export function parseBotCommand(text, env = {}) {
   const clean = String(text || "").trim();
-  // Di grup, perintah bisa berbentuk /start@NamaBot
-  const firstToken = clean ? clean.split(/\s+/)[0] : "";
-  const command = firstToken.split("@")[0].toLowerCase();
-  const argument = clean ? clean.slice(firstToken.length).trim() : "";
+  if (!clean.startsWith("/")) return null;
+  const firstToken = clean.split(/\s+/)[0];
+  const match = /^\/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?$/.exec(firstToken);
+  if (!match) return null;
+  const command = `/${match[1].toLowerCase()}`;
+  if (!BOT_COMMANDS.has(command)) return null;
+  if (match[2]) {
+    const ownUsername = String(env.BOT_USERNAME || DEFAULT_BOT_USERNAME)
+      .trim()
+      .replace(/^@/, "")
+      .toLowerCase();
+    if (match[2].toLowerCase() !== ownUsername) return null;
+  }
+  return { command, argument: clean.slice(firstToken.length).trim() };
+}
+
+export function buildReply(text, firstName = "teman", userId = null, chatId = null, env = {}) {
+  const parsed = parseBotCommand(text, env);
+  if (!parsed) return null; // bukan perintah bot ini -> diam, jangan spam
+  const { command, argument } = parsed;
 
   if (command === "/start") {
     return [
@@ -1518,22 +1551,14 @@ export function buildReply(text, firstName = "teman", userId = null, chatId = nu
       null,
     ];
   }
-  if (command.startsWith("/")) {
-    return ["Perintah itu belum aku kenal. Ketik /help ya.", null];
-  }
-  if (!clean) return ["Kirim /start untuk mulai ya.", menuKeyboard()];
-  return [
-    `Pesan kamu diterima: “${clean}”\n\n` +
-      "Ketik /outlook untuk outlook XAUUSD terbaru, atau /menu untuk menu lain.",
-    menuKeyboard(),
-  ];
+  return null; // tidak terjangkau: parseBotCommand sudah menyaring perintah
 }
 
 export function buildCallbackReply(data) {
   if (data === "about") return [ABOUT_TEXT, menuKeyboard()];
   if (data === "help") return [HELP_TEXT, menuKeyboard()];
   if (data === "ping") return ["Pong! 🏓 Bot aktif.", menuKeyboard()];
-  return ["Menu tidak dikenal. Ketik /menu ya.", menuKeyboard()];
+  return null; // callback bukan dari menu bot ini -> diam
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,41 +1647,50 @@ export async function handleUpdate(update, env) {
   const callback = update.callback_query;
   if (callback) {
     const chatId = callback.message?.chat?.id;
+    const data = String(callback.data || "");
+    const style = data.startsWith("style:") ? data.slice(6) : null;
+    // Hanya tombol dari menu bot ini yang diproses; callback lain diam saja.
+    const knownCallback =
+      data === "outlook" || data === "about" || data === "help" ||
+      data === "ping" || (style !== null && Boolean(STYLES[style]));
     // Hentikan animasi loading di tombol Telegram.
     try {
       await telegramCall(token, "answerCallbackQuery", { callback_query_id: callback.id });
     } catch (err) {
       console.error("Gagal menjawab callback query", err);
     }
+    if (!knownCallback) return;
     if (chatId !== undefined && chatId !== null) {
       if (!isAllowedChat(chatId, env)) {
         await sendMessage(token, chatId, GROUP_ONLY_TEXT);
-      } else if (callback.data === "outlook") {
+      } else if (data === "outlook") {
         await sendOutlook(env, chatId);
-      } else if (String(callback.data || "").startsWith("style:")) {
-        const style = String(callback.data).slice(6);
-        await sendOutlook(env, chatId, STYLES[style] ? style : null);
+      } else if (style !== null) {
+        await sendOutlook(env, chatId, style);
       } else {
-        const [reply, keyboard] = buildCallbackReply(callback.data || "");
-        await sendMessage(token, chatId, reply, keyboard);
+        const built = buildCallbackReply(data);
+        if (built) await sendMessage(token, chatId, built[0], built[1]);
       }
     }
     return;
   }
 
-  const message = update.message || update.edited_message;
-  if (!message) return;
+  // Hanya pesan teks baru berisi perintah bot ini yang diproses. Pesan
+  // hasil edit, teks biasa, stiker/foto (termasuk caption perintah), dan
+  // pesan layanan (member bergabung, pin, dll.) diabaikan diam-diam
+  // supaya bot tidak spam saat member ngobrol biasa.
+  const message = update.message;
+  if (!message || typeof message.text !== "string") return;
   const chatId = message.chat?.id;
   if (chatId === undefined || chatId === null) return;
+  const parsed = parseBotCommand(message.text, env);
+  if (!parsed) return;
+  const { command } = parsed;
   const sender = message.from || {};
-  const text = String(message.text || "").trim();
-  const command = text ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
   // /id tetap jalan di mana saja (hanya menampilkan ID chat itu sendiri,
   // supaya admin bisa verifikasi ID grup). Selain itu khusus grup Social UFO.
   if (!isAllowedChat(chatId, env) && command !== "/id") {
-    if (command.startsWith("/")) {
-      await sendMessage(token, chatId, GROUP_ONLY_TEXT);
-    }
+    await sendMessage(token, chatId, GROUP_ONLY_TEXT);
     return;
   }
   const styleCommands = {
@@ -1670,13 +1704,14 @@ export async function handleUpdate(update, env) {
     await sendOutlook(env, chatId, styleCommands[command]);
     return;
   }
-  const [reply, keyboard] = buildReply(
-    message.text || "",
+  const built = buildReply(
+    message.text,
     sender.first_name || "teman",
     sender.id ?? null,
     chatId,
+    env,
   );
-  await sendMessage(token, chatId, reply, keyboard);
+  if (built) await sendMessage(token, chatId, built[0], built[1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,7 +1811,7 @@ export default {
         await telegramCall(token, "setWebhook", {
           url: `https://${url.host}/webhook`,
           secret_token: expected,
-          allowed_updates: ["message", "edited_message", "callback_query"],
+          allowed_updates: ["message", "callback_query"],
           drop_pending_updates: true,
         });
       } catch (err) {

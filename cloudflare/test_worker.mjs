@@ -14,7 +14,7 @@ copyFileSync(join(here, "worker.js"), tmpCopy);
 const worker = await import(tmpCopy);
 const {
   analyze, buildReply, buildTradePlan, findFvgs, formatOutlook, lotSize,
-  isAllowedChat, _clearCache,
+  isAllowedChat, parseBotCommand, _clearCache,
 } = worker;
 const handler = worker.default;
 
@@ -163,9 +163,16 @@ await test("perintah dasar /ping /echo /id /help /menu + grup @Bot", async () =>
   assert.match(buildReply("/id", "teman", 123, 456)[0], /123/);
   assert.match(buildReply("/help")[0], /\/outlook/);
   assert.ok(buildReply("/menu")[1]);
-  assert.match(buildReply("/start@SocialufoBot", "Social")[0], /Selamat datang/);
-  assert.match(buildReply("/ngawur")[0], /\/help/);
-  assert.match(buildReply("halo bot")[0], /halo bot/);
+  // Perintah untuk bot ini (polos atau @username sendiri) diterima.
+  assert.match(
+    buildReply("/start@outlook_bysocialufo_bot", "Social")[0], /Selamat datang/);
+  assert.match(
+    buildReply("/start@OUTLOOK_BYSOCIALUFO_BOT", "Social")[0], /Selamat datang/);
+  // Selain itu diam total: perintah bot lain, perintah tak dikenal, teks biasa.
+  assert.equal(buildReply("/start@SocialufoBot", "Social"), null);
+  assert.equal(buildReply("/ngawur"), null);
+  assert.equal(buildReply("halo bot"), null);
+  assert.equal(buildReply(""), null);
 });
 
 await test("/lot math: 1000 1 3577 3572 -> 0.02", async () => {
@@ -421,7 +428,7 @@ await test("POST /setup secret benar -> setWebhook ke /webhook", async () => {
   assert.equal(telegramCalls[0].payload.url, "https://bot.example.workers.dev/webhook");
   assert.equal(telegramCalls[0].payload.secret_token, ENV.WEBHOOK_SECRET);
   assert.deepEqual(telegramCalls[0].payload.allowed_updates, [
-    "message", "edited_message", "callback_query",
+    "message", "callback_query",
   ]);
 });
 
@@ -547,6 +554,96 @@ await test("perintah filter /scalping /intraday /swing + help", async () => {
   assert.doesNotMatch(scalpText, /SWING \(H4\/D1/);
   const swingText = formatOutlook(result, "swing");
   assert.match(swingText, /SWING \(H4\/D1, SL maks 50 pips\)/);
+});
+
+await test("anti-spam: bot hanya jalan untuk perintahnya sendiri", async () => {
+  // parseBotCommand: hanya perintah dikenal milik bot ini.
+  assert.equal(parseBotCommand("halo semua"), null);
+  assert.equal(parseBotCommand("/foo"), null);
+  assert.equal(parseBotCommand("/outlook@OtherBot"), null);
+  assert.equal(parseBotCommand("cek /outlook dong"), null);
+  assert.deepEqual(parseBotCommand("/outlook"),
+    { command: "/outlook", argument: "" });
+  assert.deepEqual(parseBotCommand("/outlook@outlook_bysocialufo_bot"),
+    { command: "/outlook", argument: "" });
+  assert.deepEqual(parseBotCommand("/ECHO@Outlook_BySocialUfo_Bot halo"),
+    { command: "/echo", argument: "halo" });
+  // BOT_USERNAME dari env menimpa default.
+  assert.ok(parseBotCommand("/ping@BotBaru", { BOT_USERNAME: "@BotBaru" }));
+  assert.equal(
+    parseBotCommand("/ping@outlook_bysocialufo_bot", { BOT_USERNAME: "BotBaru" }),
+    null);
+
+  const sendUpdate = async (update, env = ENV) => {
+    installMockFetch();
+    const ctx = mockCtx();
+    const res = await handler.fetch(webhookRequest(update), env, ctx);
+    assert.equal(res.status, 200);
+    await ctx.flush();
+    return telegramCalls;
+  };
+  const msg = (chatId, extra) => ({
+    message: { chat: { id: chatId }, from: { id: 7, first_name: "Social" }, ...extra },
+  });
+
+  // Teks biasa: diam di grup yang diizinkan maupun di luar grup/private.
+  assert.equal((await sendUpdate(msg(42, { text: "gas sell gold" }))).length, 0);
+  assert.equal(
+    (await sendUpdate(msg(555, { text: "halo" }), ENV_DEFAULT_GROUP)).length, 0);
+  // Perintah tak dikenal: diam (tidak bentrok dengan bot lain di grup).
+  assert.equal((await sendUpdate(msg(42, { text: "/foo bar" }))).length, 0);
+  assert.equal(
+    (await sendUpdate(msg(555, { text: "/foo" }), ENV_DEFAULT_GROUP)).length, 0);
+  // Perintah untuk bot lain: diam, termasuk tanpa pesan penolakan grup.
+  assert.equal(
+    (await sendUpdate(msg(42, { text: "/outlook@OtherBot" }))).length, 0);
+  assert.equal(
+    (await sendUpdate(msg(555, { text: "/outlook@OtherBot" }),
+      ENV_DEFAULT_GROUP)).length, 0);
+  assert.equal(
+    (await sendUpdate(msg(555, { text: "/id@OtherBot" }),
+      ENV_DEFAULT_GROUP)).length, 0);
+  // Stiker, foto (caption perintah pun), pesan layanan, edit pesan: diam.
+  assert.equal((await sendUpdate(msg(42, { sticker: { file_id: "s1" } }))).length, 0);
+  assert.equal((await sendUpdate(msg(42, {
+    photo: [{ file_id: "p1" }], caption: "/outlook",
+  }))).length, 0);
+  assert.equal((await sendUpdate(msg(42, {
+    new_chat_members: [{ id: 9, first_name: "Baru" }],
+  }))).length, 0);
+  assert.equal((await sendUpdate(msg(42, {
+    pinned_message: { message_id: 3 },
+  }))).length, 0);
+  assert.equal((await sendUpdate({
+    edited_message: { chat: { id: 42 }, from: { id: 7 }, text: "/ping" },
+  })).length, 0);
+
+  // Perintah polos dan @username bot ini tetap jalan.
+  let calls = await sendUpdate(msg(42, { text: "/ping" }));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].payload.text, /Pong/);
+  calls = await sendUpdate(msg(42, { text: "/ping@outlook_bysocialufo_bot" }));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].payload.text, /Pong/);
+  // Perintah bot ini di luar grup: tetap penolakan grup (bukan diam).
+  calls = await sendUpdate(
+    msg(555, { text: "/ping@outlook_bysocialufo_bot" }), ENV_DEFAULT_GROUP);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].payload.text, /khusus untuk grup Social UFO/);
+  // /id polos di luar grup tetap jalan.
+  calls = await sendUpdate(msg(555, { text: "/id" }), ENV_DEFAULT_GROUP);
+  assert.match(calls[0].payload.text, /Chat ID: 555/);
+
+  // Callback tak dikenal / gaya tak valid: hanya answerCallbackQuery,
+  // tanpa sendMessage.
+  calls = await sendUpdate({
+    callback_query: { id: "cbX", data: "menu-bot-lain", message: { chat: { id: 42 } } },
+  });
+  assert.deepEqual(calls.map((c) => c.method), ["answerCallbackQuery"]);
+  calls = await sendUpdate({
+    callback_query: { id: "cbY", data: "style:ngawur", message: { chat: { id: 42 } } },
+  });
+  assert.deepEqual(calls.map((c) => c.method), ["answerCallbackQuery"]);
 });
 
 // --- Timing analisis (jumlah candle realistis) -------------------------------
