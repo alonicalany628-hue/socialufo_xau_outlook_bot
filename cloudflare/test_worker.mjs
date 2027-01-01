@@ -483,14 +483,14 @@ await test("RR struktur bisa 1:4+ dan runner ditampilkan", async () => {
 
 await test("restriksi grup: hanya grup Social UFO, /id tetap jalan", async () => {
   // Bentuk ID Telegram supergroup dan bentuk mentah sama-sama diterima.
-  assert.equal(isAllowedChat(-100447241224, ENV_DEFAULT_GROUP), true);
-  assert.equal(isAllowedChat(100447241224, ENV_DEFAULT_GROUP), true);
-  assert.equal(isAllowedChat("-100447241224", ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat(-1004472412247, ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat(1004472412247, ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat("-1004472412247", ENV_DEFAULT_GROUP), true);
   assert.equal(isAllowedChat(42, ENV_DEFAULT_GROUP), false);
   assert.equal(isAllowedChat(-100999999999, ENV_DEFAULT_GROUP), false);
   // Env override menimpa default.
   assert.equal(isAllowedChat(42, ENV), true);
-  assert.equal(isAllowedChat(-100447241224, ENV), false);
+  assert.equal(isAllowedChat(-1004472412247, ENV), false);
 
   installMockFetch();
   const ctx = mockCtx();

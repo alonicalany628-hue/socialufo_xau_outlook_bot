@@ -13,7 +13,7 @@
 // - XAU_PRICE_OFFSET   : opsional; geser semua level harga, mis. "1.50"
 // - DATA_PROVIDER      : opsional; auto|biquote|twelvedata|binance
 // - ALLOWED_CHAT_IDS   : opsional; daftar chat ID dipisah koma. Default hanya
-//                        grup Social UFO (-100447241224).
+//                        grup Social UFO (-1004472412247).
 //
 // Route: GET / (health), POST /webhook, GET+POST /setup.
 // Jangan tulis token/secret langsung di kode ini.
@@ -30,7 +30,7 @@ const STYLES = {
   swing: { label: "SWING", icon: "🌊", timeframes: ["H4", "D1"], slCap: 5.0 },
 };
 const GROUP_LINK = "https://t.me/soocialufodisc";
-const DEFAULT_ALLOWED_CHAT_IDS = ["-100447241224"];
+const DEFAULT_ALLOWED_CHAT_IDS = ["-1004472412247"];
 
 // ---------------------------------------------------------------------------
 // Util format
@@ -1574,7 +1574,7 @@ async function sendMessage(token, chatId, text, replyMarkup = null) {
 }
 
 // Bot hanya untuk grup Social UFO. ALLOWED_CHAT_IDS (koma) menimpa default.
-// Bentuk -100447241224 dan 100447241224 sama-sama diterima.
+// Bentuk -1004472412247 dan 1004472412247 sama-sama diterima.
 export function allowedChatIds(env) {
   const raw = String(env.ALLOWED_CHAT_IDS || "").trim();
   const configured = raw
