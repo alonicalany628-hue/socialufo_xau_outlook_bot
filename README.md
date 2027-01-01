@@ -98,6 +98,23 @@ AUTO_OUTLOOK_HOURS=4             # kirim outlook tiap 4 jam
 - Bot memakai long polling, tidak perlu membuka port. Di Render jalankan
   sebagai **Background Worker**, bukan Web Service.
 
+## Deploy gratis serverless (Vercel, mode webhook)
+
+Kalau hosting worker berbayar/penuh, bot juga bisa jalan sebagai webhook
+serverless di Vercel (gratis untuk pemakaian pribadi):
+
+1. Import repo ini di Vercel.
+2. Isi environment variable:
+   - `TELEGRAM_BOT_TOKEN` = token dari BotFather
+   - `WEBHOOK_SECRET` = teks rahasia bebas buatanmu (mis. 32 karakter acak)
+3. Deploy, lalu buka `https://<domain-vercel-kamu>/api/setup`, masukkan
+   `WEBHOOK_SECRET` yang sama, submit. Webhook Telegram langsung aktif.
+4. Tes di Telegram: `/start`, lalu `/outlook`.
+
+Mode webhook dan polling tidak bisa jalan bersamaan untuk bot yang sama;
+webhook yang terakhir diaktifkan yang dipakai Telegram. Outlook otomatis
+berjadwal hanya ada di mode polling.
+
 ## Tes
 
 ```bash

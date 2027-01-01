@@ -1,0 +1,1 @@
+{"functions":{"api/setup.py":{"maxDuration":30},"api/webhook.py":{"maxDuration":60}}}
