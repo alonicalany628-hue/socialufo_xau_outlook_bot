@@ -173,23 +173,25 @@ await test("/lot math: 1000 1 3577 3572 -> 0.02", async () => {
 
 await test("trade plan BUY wajib RR TP2 >= 1:2", async () => {
   const zone = { kind: "demand", low: 100, high: 104, timeframe: "H1", fresh: true };
-  // Entry 102, SL 99 (buffer 1), risk 3 -> TP2 harus >= 108.
+  // Buy limit ideal 101 (25% zona), SL 99 (buffer 1), risk 2 -> TP2 >= 105.
   const plan = buildTradePlan("BUY", 110, zone, [105, 109, 115], 1);
   assert.equal(plan.status, "TUNGGU RETEST");
-  assert.equal(plan.entry, 102);
+  assert.equal(plan.entry, 101);
+  assert.equal(plan.limitOption.entry, 101);
+  assert.equal(plan.midpoint, 102);
   assert.equal(plan.stopLoss, 99);
-  assert.equal(plan.tp2, 109);
+  assert.equal(plan.tp2, 105);
   assert.ok(plan.rrTp2 >= 2.0);
   assert.equal(plan.rrOk, true);
 });
 
 await test("NO TRADE bila tidak ada target RR 1:2", async () => {
   const zone = { kind: "demand", low: 100, high: 104, timeframe: "H1", fresh: true };
-  const plan = buildTradePlan("BUY", 110, zone, [105, 107], 1);
+  const plan = buildTradePlan("BUY", 110, zone, [103, 104], 1);
   assert.equal(plan.status, "NO TRADE");
   assert.equal(plan.rrOk, false);
   assert.match(plan.reason, /RR 1:2/);
-  assert.equal(plan.tp2, 108); // level minimal yang dibutuhkan
+  assert.equal(plan.tp2, 105); // level minimal yang dibutuhkan dari limit 101
 });
 
 await test("SELL di dalam zona = VALID, SL di atas entry", async () => {
@@ -199,6 +201,58 @@ await test("SELL di dalam zona = VALID, SL di atas entry", async () => {
   assert.ok(plan.stopLoss > plan.entry);
   assert.ok(plan.tp2 < plan.entry);
   assert.ok(plan.rrTp2 >= 2.0);
+});
+
+await test("sell limit ideal di atas harga sekarang, RR lebih baik dari market", async () => {
+  // Skenario live: harga 3,576.89 di paruh bawah supply 3,576.01-3,579.08,
+  // area Discount. Sell limit ideal = 75% zona = 3,578.31, SL 3,580.90.
+  const zone = { kind: "supply", low: 3576.01, high: 3579.08, timeframe: "M15", fresh: true };
+  const plan = buildTradePlan(
+    "SELL", 3576.89, zone, [3574.15, 3570.73, 3568.01, 3565.13], 1.82, [],
+    { premium: false, marketClosed: true },
+  );
+  assert.ok(Math.abs(plan.limitOption.entry - 3578.3125) < 1e-9);
+  assert.ok(plan.limitOption.entry > 3576.89, "sell limit di atas harga sekarang");
+  assert.equal(plan.marketOption.entry, 3576.89);
+  assert.ok(Math.abs(plan.stopLoss - 3580.9) < 1e-9);
+  // Target TP sama untuk kedua opsi, RR limit lebih baik.
+  assert.equal(plan.limitOption.tp2, plan.marketOption.tp2);
+  assert.ok(plan.limitOption.rrTp2 > plan.marketOption.rrTp2);
+  // Filter RR: limit lolos 1:2, market tidak -> plan tetap valid via limit.
+  assert.equal(plan.limitOption.rrOk, true);
+  assert.equal(plan.marketOption.rrOk, false);
+  assert.equal(plan.rrOk, true);
+  assert.notEqual(plan.status, "NO TRADE");
+  assert.match(plan.recommendation, /Utamakan sell limit/);
+  assert.match(plan.recommendation, /tidak lolos/);
+  assert.match(plan.recommendation, /Market tutup/);
+  assert.match(plan.recommendation, /revalidasi/);
+});
+
+await test("buy limit ideal di bawah harga sekarang, RR lebih baik dari market", async () => {
+  const zone = { kind: "demand", low: 100, high: 104, timeframe: "H1", fresh: true };
+  const plan = buildTradePlan("BUY", 103, zone, [104.5, 108, 112], 1);
+  assert.equal(plan.limitOption.entry, 101); // 25% zona
+  assert.ok(plan.limitOption.entry < 103, "buy limit di bawah harga sekarang");
+  assert.equal(plan.marketOption.entry, 103);
+  assert.equal(plan.limitOption.tp2, plan.marketOption.tp2);
+  assert.ok(plan.limitOption.rrTp2 > plan.marketOption.rrTp2);
+  assert.equal(plan.limitOption.rrOk, true);
+  assert.equal(plan.marketOption.rrOk, false); // RR market 1:1.25
+  assert.match(plan.recommendation, /Utamakan buy limit/);
+});
+
+await test("RR filter dari limit: market lolos tapi limit tidak = NO TRADE", async () => {
+  // Harga sudah melewati level sell limit ideal (199), target hanya 195.5:
+  // RR limit 1:1.75 (tidak lolos), RR market 1:2.67 (lolos hitungan).
+  const zone = { kind: "supply", low: 196, high: 200, timeframe: "M15", fresh: true };
+  const plan = buildTradePlan("SELL", 199.5, zone, [195.5], 1);
+  assert.equal(plan.limitOption.rrOk, false);
+  assert.equal(plan.marketOption.rrOk, true);
+  assert.equal(plan.status, "NO TRADE");
+  assert.equal(plan.rrOk, false);
+  assert.match(plan.recommendation, /tetap NO TRADE/);
+  assert.match(plan.recommendation, /entry limit ideal/);
 });
 
 await test("bullish FVG terdeteksi", async () => {
@@ -235,8 +289,13 @@ await test("analyze + format outlook sintetis profesional", async () => {
   assert.ok(result.plan.tp3 > result.plan.tp2, "TP3 di atas TP2");
   assert.match(text, /TRADE PLAN BUY — TUNGGU RETEST/);
   assert.match(text, /Zona entry: .*FVG|Zona entry: .*OB/);
-  assert.match(text, /Entry: [\d,]+\.\d{2}/);
-  assert.match(text, /SL: [\d,]+\.\d{2}.*per 0\.01 lot/);
+  assert.match(text, /Opsi 1 — Entry limit ideal/);
+  assert.match(text, /Buy limit: [\d,]+\.\d{2}.*25% zona/);
+  assert.match(text, /Opsi 2 — Entry sekarang \/ market \(kondisional\)/);
+  assert.match(text, /Jangan market entry tanpa konfirmasi/);
+  assert.match(text, /Rekomendasi:/);
+  assert.match(text, /SL bersama: [\d,]+\.\d{2}/);
+  assert.match(text, /Risk: [\d,]+\.\d{2} poin = \$[\d,]+\.\d{2} per 0\.01 lot/);
   assert.match(text, /TP1: .*RR 1:\d+\.\d{2}/);
   assert.match(text, /TP2: .*RR 1:\d+\.\d{2}.*min 1:2/);
   assert.match(text, /TP3: .*RR 1:\d+\.\d{2}/);
@@ -253,9 +312,19 @@ await test("market tutup terflag + status TUNGGU MARKET OPEN / NO TRADE", async 
   const now = candles.M15.at(-1).time + 10 * 60_000;
   const result = analyze(candles, "data tes", { marketState: "closed" }, now);
   assert.equal(result.marketClosed, true);
-  assert.match(formatOutlook(result), /Market tampak tutup/);
+  const text = formatOutlook(result);
+  assert.match(text, /Market tampak tutup/);
   if (result.plan) {
     assert.ok(["TUNGGU MARKET OPEN", "NO TRADE"].includes(result.plan.status));
+    // Market tutup: tidak boleh ada instruksi entry sekarang.
+    assert.doesNotMatch(text, /entry sekarang/i);
+    assert.doesNotMatch(text, /(buy|sell) sekarang/i);
+    assert.match(text, /Opsi 2 — Entry saat market buka \(kondisional, bukan sekarang\)/);
+    assert.match(text, /Jangan entry saat market tutup/);
+    assert.match(text, /revalidasi/);
+    assert.match(text, /gap/);
+    assert.match(text, /spread/);
+    assert.match(text, /Opsi 1 — Entry limit ideal/);
   }
 });
 

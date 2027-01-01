@@ -500,58 +500,184 @@ function dealingRange(candles, lookback = 60) {
 // Trade plan dengan filter RR minimal 1:2
 // ---------------------------------------------------------------------------
 
-export function buildTradePlan(direction, price, entryZone, targets, buffer, confluence = []) {
-  // Entry di 50% zona (consequent encroachment), SL di luar zona + buffer.
-  // TP2 wajib target likuiditas dengan RR >= 1:2, kalau tidak ada -> NO TRADE.
+function buildEntryOption(direction, entry, stopLoss, targets) {
+  // Satu opsi eksekusi: entry tertentu, SL yang sama, TP dari likuiditas.
+  // TP2 wajib target likuiditas dengan RR >= 1:2.
   const buy = direction === "BUY";
-  let entry = zoneMid(entryZone);
-  // Harga sudah di dalam zona: entry pakai harga sekarang.
-  if (entryZone.low <= price && price <= entryZone.high) entry = price;
-  const stopLoss = buy ? entryZone.low - buffer : entryZone.high + buffer;
   const risk = Math.abs(entry - stopLoss);
-  if (risk <= 0) throw new Error("Risk tidak valid");
-
   const validTargets = targets
     .filter((t) => (buy ? t > entry : t < entry))
     .sort((a, b) => (buy ? a - b : b - a));
-  const rr = (target) => Math.abs(target - entry) / risk;
-
+  const rr = (target) =>
+    target === null || target === undefined ? null : Math.abs(target - entry) / risk;
   const tp2Candidates = validTargets.filter((t) => rr(t) >= MIN_RR);
-  const oneR = buy ? entry + risk : entry - risk;
   const tp1Candidates = validTargets.filter((t) => rr(t) >= 1.0);
+  const oneR = buy ? entry + risk : entry - risk;
   const tp1 = tp1Candidates.length ? tp1Candidates[0] : oneR;
+  const neededTp2 = buy ? entry + MIN_RR * risk : entry - MIN_RR * risk;
+  const tp2 = tp2Candidates.length ? tp2Candidates[0] : neededTp2;
+  const tp3 = tp2Candidates.length > 1 ? tp2Candidates[1] : null;
+  return {
+    entry,
+    stopLoss,
+    risk,
+    tp1,
+    tp2,
+    tp3,
+    rrTp1: rr(tp1),
+    rrTp2: rr(tp2),
+    rrTp3: rr(tp3),
+    // rrOk hanya true bila tp2 adalah target likuiditas nyata (bukan level
+    // minimal yang dibutuhkan).
+    rrOk: tp2Candidates.length > 0,
+    neededTp2,
+  };
+}
 
-  const base = { direction, entryZone, entry, stopLoss, tp1, risk, confluence };
-  if (!tp2Candidates.length) {
-    const needed = buy ? entry + MIN_RR * risk : entry - MIN_RR * risk;
-    return {
-      ...base,
-      tp2: needed,
-      tp3: null,
-      rrTp2: MIN_RR,
-      rrOk: false, // tp2 di sini level minimal yang dibutuhkan, bukan target nyata
-      status: "NO TRADE",
-      reason:
-        `Tidak ada target likuiditas dengan RR 1:2 ` +
-        `(butuh TP minimal ${needed.toFixed(2)}). Tunggu entry lebih dalam ` +
-        `atau target baru terbentuk.`,
+export function buildTradePlan(
+  direction,
+  price,
+  entryZone,
+  targets,
+  buffer,
+  confluence = [],
+  context = {},
+) {
+  // Dua opsi eksekusi dengan SL yang sama (di luar zona + buffer):
+  // 1) Entry limit ideal (diutamakan): SELL di 75% zona supply, BUY di 25%
+  //    zona demand. Filter RR minimal 1:2 dinilai dari opsi limit ini.
+  // 2) Entry market di harga sekarang: hanya kondisional bila harga sudah
+  //    di dalam zona DAN konfirmasi M5/M15 muncul.
+  const buy = direction === "BUY";
+  const zoneWidth = entryZone.high - entryZone.low;
+  const midpoint = zoneMid(entryZone); // 50% zona (consequent encroachment)
+  const limitEntry = buy
+    ? entryZone.low + 0.25 * zoneWidth
+    : entryZone.low + 0.75 * zoneWidth;
+  const stopLoss = buy ? entryZone.low - buffer : entryZone.high + buffer;
+  if (Math.abs(limitEntry - stopLoss) <= 0) throw new Error("Risk tidak valid");
+
+  const limitOption = { ...buildEntryOption(direction, limitEntry, stopLoss, targets), midpoint };
+  let marketOption = buildEntryOption(direction, price, stopLoss, targets);
+  if (limitOption.rrOk) {
+    // Samakan target TP kedua opsi supaya RR bisa dibandingkan apple-to-apple:
+    // target likuiditasnya sama, yang beda hanya harga entry-nya.
+    const rrAtMarket = (target) =>
+      target === null || target === undefined
+        ? null
+        : ((buy ? target - price : price - target) / marketOption.risk);
+    marketOption = {
+      ...marketOption,
+      tp1: limitOption.tp1,
+      tp2: limitOption.tp2,
+      tp3: limitOption.tp3,
+      rrTp1: rrAtMarket(limitOption.tp1),
+      rrTp2: rrAtMarket(limitOption.tp2),
+      rrTp3: rrAtMarket(limitOption.tp3),
+      rrOk: rrAtMarket(limitOption.tp2) >= MIN_RR,
     };
   }
 
-  const tp2 = tp2Candidates[0];
-  const tp3 = tp2Candidates.length > 1 ? tp2Candidates[1] : null;
   const inZone = entryZone.low <= price && price <= entryZone.high;
+  const zonePositionPct =
+    zoneWidth > 0 ? ((price - entryZone.low) / zoneWidth) * 100 : 50;
+  // Harga sudah melewati level limit ideal (SELL di atas 75% zona / BUY di
+  // bawah 25% zona): limit di level itu akan langsung terisi seperti market.
+  const pastLimit = buy ? price <= limitEntry : price >= limitEntry;
+  const wrongArea =
+    context.premium === undefined ? false : buy ? context.premium : !context.premium;
+  const limitName = buy ? "buy limit" : "sell limit";
+  const priceLabel = context.marketClosed ? "harga terakhir" : "harga sekarang";
+  const rrText = (option) =>
+    option.rrTp2 === null ? "-" : `1:${option.rrTp2.toFixed(2)}`;
+
+  let recommendation;
+  if (!limitOption.rrOk && !marketOption.rrOk) {
+    recommendation =
+      `Tidak ada opsi yang lolos RR 1:2 (limit ${rrText(limitOption)}, ` +
+      `market ${rrText(marketOption)}). Jangan dipaksakan.`;
+  } else if (limitOption.rrOk && !marketOption.rrOk) {
+    recommendation =
+      `Utamakan ${limitName} ${fmt(limitEntry)}: RR-nya ${rrText(limitOption)} ` +
+      `dan lolos min 1:2, sedangkan entry di ${priceLabel} RR-nya hanya ` +
+      `${rrText(marketOption)} (tidak lolos). Jangan kejar harga.`;
+  } else if (!limitOption.rrOk && marketOption.rrOk) {
+    recommendation =
+      `Plan ini tetap NO TRADE karena dinilai dari entry limit ideal ` +
+      `(RR ${rrText(limitOption)}, tidak lolos 1:2), walaupun entry di ` +
+      `${priceLabel} secara hitungan RR-nya ${rrText(marketOption)}. Harga sudah ` +
+      `melewati level limit ideal; jangan jadikan itu alasan market entry ` +
+      `tanpa konfirmasi kuat.`;
+  } else if (inZone && pastLimit) {
+    recommendation =
+      `Harga sudah di area limit ideal zona, jadi entry terkonfirmasi di ` +
+      `sekitar ${priceLabel} masuk akal (RR ${rrText(marketOption)}) — ` +
+      `tetap hanya setelah konfirmasi M5/M15. ${limitName} ${fmt(limitEntry)} ` +
+      `sudah terlewati dan akan terisi seperti market, bukan lagi limit ` +
+      `yang lebih baik.`;
+  } else {
+    const half = buy
+      ? "paruh atas zona demand"
+      : "paruh bawah zona supply";
+    recommendation =
+      `Utamakan ${limitName} ${fmt(limitEntry)} (RR ${rrText(limitOption)} ` +
+      `vs market ${rrText(marketOption)}): harga masih di ${half}` +
+      (wrongArea
+        ? ` dan di area ${buy ? "Premium" : "Discount"}, jadi entry sekarang ` +
+          `kurang ideal secara lokasi`
+        : "") +
+      `. Entry market hanya bila konfirmasi M5/M15 muncul dan harga mulai ` +
+      `displacement menjauh dari zona (risiko limit tidak terisi).`;
+  }
+  if (context.marketClosed) {
+    recommendation =
+      `Market tutup: ini rencana persiapan, bukan instruksi entry. ` +
+      recommendation +
+      ` Pending limit hanya dipasang setelah revalidasi saat market buka ` +
+      `(waspada gap dan spread melebar di open).`;
+  }
+
+  const base = {
+    direction,
+    entryZone,
+    // Field utama = opsi limit ideal (yang diutamakan).
+    entry: limitOption.entry,
+    stopLoss,
+    tp1: limitOption.tp1,
+    tp2: limitOption.tp2,
+    tp3: limitOption.tp3,
+    risk: limitOption.risk,
+    rrTp2: limitOption.rrTp2,
+    rrOk: limitOption.rrOk,
+    limitOption,
+    marketOption,
+    midpoint,
+    price,
+    inZone,
+    zonePositionPct,
+    recommendation,
+    confluence,
+  };
+
+  if (!limitOption.rrOk) {
+    return {
+      ...base,
+      status: "NO TRADE",
+      reason:
+        `Tidak ada target likuiditas dengan RR 1:2 dari entry limit ideal ` +
+        `${fmt(limitEntry)} (butuh TP minimal ${fmt(limitOption.neededTp2)}). ` +
+        `Tunggu entry lebih dalam atau target baru terbentuk.`,
+    };
+  }
+
   return {
     ...base,
-    tp2,
-    tp3,
-    rrTp2: rr(tp2),
-    rrOk: true,
     status: inZone ? "VALID" : "TUNGGU RETEST",
     reason: inZone
-      ? "Harga berada di zona entry. Tunggu konfirmasi M5/M15 " +
-        "(sweep + CHoCH/displacement) sebelum eksekusi."
-      : "Pasang limit di zona entry, jangan kejar harga (chasing).",
+      ? `Harga berada di zona entry, tapi itu bukan berarti eksekusi ` +
+        `saat itu juga. Pasang ${limitName} di level ideal, atau tunggu ` +
+        `konfirmasi M5/M15 (sweep + CHoCH/displacement) sebelum eksekusi.`
+      : `Pasang ${limitName} di zona entry, jangan kejar harga (chasing).`,
   };
 }
 
@@ -743,6 +869,7 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
       buy ? buyTargets : sellTargets,
       buffer,
       confluence,
+      { premium, marketClosed },
     );
     if (Math.abs(score) < 2 && plan.status !== "NO TRADE") {
       plan.status = "NO TRADE";
@@ -761,8 +888,10 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
     if (marketClosed && plan.status !== "NO TRADE") {
       plan.status = "TUNGGU MARKET OPEN";
       plan.reason +=
-        " Market sedang tutup, jadi ini rencana persiapan — " +
-        "validasi ulang zona dan harga saat market buka.";
+        " Market sedang tutup, jadi ini rencana persiapan saja, bukan " +
+        "instruksi entry — validasi ulang zona dan harga saat market " +
+        "buka, waspada gap/spread di open, dan pending limit hanya " +
+        "dipasang setelah revalidasi itu.";
     }
   }
 
@@ -890,26 +1019,92 @@ export function formatOutlook(result) {
         `(Grade ${planGrade(plan)}, konfluensi ${plan.confluence.length})`,
     );
     lines.push(`• Zona entry: ${zoneText(plan.entryZone)}`);
-    lines.push(`• Entry: ${fmt(plan.entry)}`);
+    const buy = plan.direction === "BUY";
+    const limit = plan.limitOption;
+    const market = plan.marketOption;
+    const rrLine = (label, target, rr, suffix = "") =>
+      target === null || target === undefined
+        ? null
+        : `• ${label}: ${fmt(target)}  (RR 1:${rr.toFixed(2)}${suffix})`;
+    const tpLines = (option, isLimit) => {
+      const out = [];
+      const tp1 = rrLine("TP1", option.tp1, option.rrTp1, ", parsial/BE");
+      if (tp1) out.push(tp1);
+      if (option.rrOk) {
+        out.push(rrLine("TP2", option.tp2, option.rrTp2, " ✅ min 1:2"));
+      } else if (isLimit) {
+        out.push(
+          `• TP2 minimal dibutuhkan: ${fmt(option.neededTp2)} (RR 1:2.00) — ` +
+            "belum ada target likuiditas sejauh itu ⛔",
+        );
+      } else {
+        out.push(
+          rrLine("TP2", option.tp2, option.rrTp2, " ⛔ di bawah min 1:2"),
+        );
+      }
+      const tp3 = rrLine("TP3", option.tp3, option.rrTp3);
+      if (tp3) out.push(tp3);
+      return out;
+    };
+
     lines.push(
-      `• SL: ${fmt(plan.stopLoss)}  (risk ${fmt(plan.risk)} poin = ` +
-        `$${fmt(plan.risk)} per 0.01 lot)`,
+      `• SL bersama: ${fmt(plan.stopLoss)}  • Invalidasi: close H1 ` +
+        `menembus ${fmt(plan.stopLoss)}`,
     );
-    const tp1Rr = Math.abs(plan.tp1 - plan.entry) / plan.risk;
-    lines.push(`• TP1: ${fmt(plan.tp1)}  (RR 1:${tp1Rr.toFixed(2)}, parsial/BE)`);
-    if (plan.rrOk) {
-      lines.push(`• TP2: ${fmt(plan.tp2)}  (RR 1:${plan.rrTp2.toFixed(2)}) ✅ min 1:2`);
-    } else {
+    lines.push("");
+    lines.push("🎯 Opsi 1 — Entry limit ideal (diutamakan)");
+    lines.push(
+      `• ${buy ? "Buy" : "Sell"} limit: ${fmt(limit.entry)} ` +
+        `(${buy ? "25%" : "75%"} zona; alternatif 50%/CE ${fmt(plan.midpoint)})`,
+    );
+    lines.push(
+      `• Risk: ${fmt(limit.risk)} poin = $${fmt(limit.risk)} per 0.01 lot`,
+    );
+    lines.push(...tpLines(limit, true));
+    lines.push(
+      "• Catatan fill: limit lebih dalam = harga & RR lebih baik, tapi " +
+        "peluang terisi lebih kecil — bisa saja harga berbalik sebelum " +
+        "menyentuh limit. Itu tradeoff-nya, bukan kegagalan plan.",
+    );
+    lines.push("");
+    if (result.marketClosed) {
+      lines.push("⚡ Opsi 2 — Entry saat market buka (kondisional, bukan sekarang)");
       lines.push(
-        `• TP2 minimal dibutuhkan: ${fmt(plan.tp2)} (RR 1:2.00) — ` +
-          "belum ada target likuiditas sejauh itu ⛔",
+        `• Harga terakhir: ${fmt(result.price)}` +
+          (plan.inZone
+            ? ` (di dalam zona, posisi ${plan.zonePositionPct.toFixed(0)}% zona)`
+            : " (di luar zona entry)"),
+      );
+    } else {
+      lines.push("⚡ Opsi 2 — Entry sekarang / market (kondisional)");
+      lines.push(
+        `• Harga sekarang: ${fmt(result.price)}` +
+          (plan.inZone
+            ? ` (di dalam zona, posisi ${plan.zonePositionPct.toFixed(0)}% zona)`
+            : " (di luar zona entry)"),
       );
     }
-    if (plan.tp3) {
-      const tp3Rr = Math.abs(plan.tp3 - plan.entry) / plan.risk;
-      lines.push(`• TP3: ${fmt(plan.tp3)}  (RR 1:${tp3Rr.toFixed(2)})`);
+    lines.push(
+      `• Risk: ${fmt(market.risk)} poin = $${fmt(market.risk)} per 0.01 lot`,
+    );
+    lines.push(...tpLines(market, false));
+    if (!plan.inZone) {
+      lines.push(
+        "• Harga belum di zona entry — market entry di sini tidak " +
+          "disarankan; RR di atas hanya perbandingan hitungan.",
+      );
     }
-    lines.push(`• Invalidasi: close H1 menembus ${fmt(plan.stopLoss)}`);
+    lines.push(
+      result.marketClosed
+        ? "• Jangan entry saat market tutup. Opsi ini hanya dipertimbangkan " +
+            "setelah market buka, zona/harga direvalidasi, dan konfirmasi " +
+            "M5/M15 (sweep + CHoCH/displacement) muncul. Waspada gap dan " +
+            "spread melebar di open."
+        : "• Hanya bila konfirmasi M5/M15 (sweep + CHoCH/displacement) " +
+            "muncul. Jangan market entry tanpa konfirmasi.",
+    );
+    lines.push("");
+    lines.push(`⭐ Rekomendasi: ${plan.recommendation}`);
     if (plan.confluence.length) {
       lines.push("• Konfluensi: " + plan.confluence.join("; "));
     }
