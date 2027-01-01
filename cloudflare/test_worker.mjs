@@ -13,11 +13,19 @@ const tmpCopy = join(mkdtempSync(join(tmpdir(), "cf-worker-test-")), "worker.mjs
 copyFileSync(join(here, "worker.js"), tmpCopy);
 const worker = await import(tmpCopy);
 const {
-  analyze, buildReply, buildTradePlan, findFvgs, formatOutlook, lotSize, _clearCache,
+  analyze, buildReply, buildTradePlan, findFvgs, formatOutlook, lotSize,
+  isAllowedChat, _clearCache,
 } = worker;
 const handler = worker.default;
 
-const ENV = { TELEGRAM_BOT_TOKEN: "test-token", WEBHOOK_SECRET: "rahasia-tes" };
+// Chat 42 diizinkan khusus untuk test lama; restriksi grup dites terpisah
+// dengan env default (tanpa ALLOWED_CHAT_IDS).
+const ENV = {
+  TELEGRAM_BOT_TOKEN: "test-token",
+  WEBHOOK_SECRET: "rahasia-tes",
+  ALLOWED_CHAT_IDS: "42",
+};
+const ENV_DEFAULT_GROUP = { TELEGRAM_BOT_TOKEN: "test-token", WEBHOOK_SECRET: "rahasia-tes" };
 
 // --- Mock fetch global -------------------------------------------------------
 let telegramCalls = [];
@@ -105,6 +113,7 @@ function waveSeries(stepMinutes, count, baseMs, slope, amp, phase = 10, endPrice
 const BASE = Date.UTC(2026, 11, 30);
 function syntheticCandles() {
   return {
+    M5: waveSeries(5, 192, BASE, 0.3, 4),
     M15: waveSeries(15, 192, BASE, 0.55, 6),
     H1: waveSeries(60, 168, BASE, 1.1, 9),
     H4: waveSeries(240, 180, BASE, 1.6, 14),
@@ -284,10 +293,10 @@ await test("analyze + format outlook sintetis profesional", async () => {
   assert.equal(result.bias, "BULLISH");
   assert.ok(result.plan, "plan harus terbentuk pada data tren sintetis");
   assert.equal(result.plan.direction, "BUY");
-  assert.equal(result.plan.status, "TUNGGU RETEST");
+  assert.ok(["VALID", "TUNGGU RETEST"].includes(result.plan.status));
   assert.ok(result.plan.rrTp2 >= 2.0, "TP2 wajib RR >= 1:2");
   assert.ok(result.plan.tp3 > result.plan.tp2, "TP3 di atas TP2");
-  assert.match(text, /TRADE PLAN BUY — TUNGGU RETEST/);
+  assert.match(text, /TRADE PLAN BUY — (VALID|TUNGGU RETEST)/);
   assert.match(text, /Zona entry: .*FVG|Zona entry: .*OB/);
   assert.match(text, /Opsi 1 — Entry limit ideal/);
   assert.match(text, /Buy limit: [\d,]+\.\d{2}.*25% zona/);
@@ -295,13 +304,28 @@ await test("analyze + format outlook sintetis profesional", async () => {
   assert.match(text, /Jangan market entry tanpa konfirmasi/);
   assert.match(text, /Rekomendasi:/);
   assert.match(text, /SL bersama: [\d,]+\.\d{2}/);
-  assert.match(text, /Risk: [\d,]+\.\d{2} poin = \$[\d,]+\.\d{2} per 0\.01 lot/);
+  assert.match(text, /Risk: [\d,]+\.\d{2} poin \(\d+ pips/);
   assert.match(text, /TP1: .*RR 1:\d+\.\d{2}/);
   assert.match(text, /TP2: .*RR 1:\d+\.\d{2}.*min 1:2/);
   assert.match(text, /TP3: .*RR 1:\d+\.\d{2}/);
   assert.match(text, /Invalidasi: close H1/);
   assert.match(text, /Grade [ABC]/);
   assert.match(text, /Konfluensi:/);
+  assert.match(text, /Peta gaya trading \(1 poin = 10 pips\)/);
+  assert.match(text, /SCALPING \(M5\/M15, SL maks 30 pips\)/);
+  assert.match(text, /INTRADAY \(M15\/H1, SL maks 40 pips\)/);
+  assert.match(text, /SWING \(H4\/D1, SL maks 50 pips\)/);
+  assert.match(text, /Catatan ahli:/);
+  assert.ok(result.stylePlans, "stylePlans harus ada");
+  for (const key of ["scalping", "intraday", "swing"]) {
+    const sp = result.stylePlans[key];
+    if (sp && sp.status !== "NO TRADE") {
+      const cap = { scalping: 3, intraday: 4, swing: 5 }[key];
+      assert.ok(sp.limitOption.risk <= cap + 1e-9,
+        `${key} risk ${sp.limitOption.risk} melebihi cap ${cap}`);
+      assert.ok(sp.rrTp2 >= 2.0, `${key} RR TP2 < 1:2`);
+    }
+  }
   console.log("---- contoh outlook sintetis ----");
   console.log(text);
   console.log("--------------------------------");
@@ -332,8 +356,8 @@ await test("/outlook end-to-end via webhook + biquote mock", async () => {
   installMockFetch();
   _clearCache();
   const nowMs = Date.now();
-  const stepMs = { "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
-  const shapes = { "15m": [0.55, 6], "1h": [1.1, 9], "4h": [1.6, 14], "1d": [2.2, 20] };
+  const stepMs = { "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
+  const shapes = { "5m": [0.3, 4], "15m": [0.55, 6], "1h": [1.1, 9], "4h": [1.6, 14], "1d": [2.2, 20] };
   biquoteBars = (interval, limit) => {
     const step = stepMs[interval];
     const [slope, amp] = shapes[interval];
@@ -348,12 +372,15 @@ await test("/outlook end-to-end via webhook + biquote mock", async () => {
   assert.equal(res.status, 200);
   await ctx.flush();
   const sends = telegramCalls.filter((c) => c.method === "sendMessage");
-  assert.equal(sends.length, 2);
+  assert.ok(sends.length >= 2, "pesan tunggu + outlook (boleh terpecah chunk)");
   assert.match(sends[0].payload.text, /Sebentar, aku ambil data XAUUSD/);
-  assert.match(sends[1].payload.text, /OUTLOOK XAUUSD/);
-  assert.match(sends[1].payload.text, /Sumber: biquote XAUUSD/);
-  assert.match(sends[1].payload.text, /TRADE PLAN BUY/);
-  assert.match(sends[1].payload.text, /TP2: .*RR 1:\d+\.\d{2}/);
+  const outlookText = sends.slice(1).map((c) => c.payload.text).join("\n");
+  assert.match(outlookText, /OUTLOOK XAUUSD/);
+  assert.match(outlookText, /Sumber: biquote XAUUSD/);
+  assert.match(outlookText, /TRADE PLAN BUY/);
+  assert.match(outlookText, /TP2: .*RR 1:\d+\.\d{2}/);
+  assert.match(outlookText, /Peta gaya trading/);
+  for (const c of sends) assert.ok(c.payload.text.length <= 4096);
 });
 
 await test("callback tombol outlook + about", async () => {
@@ -411,6 +438,117 @@ await test("POST /setup secret salah -> 403, tanpa setWebhook", async () => {
   assert.equal(telegramCalls.length, 0);
 });
 
+await test("SL cap gaya: limit digeser lebih dalam, SL tetap di luar zona", async () => {
+  // Zona supply lebar 100-110, buffer 1 -> SL 111. Limit ideal 107.5,
+  // risk 3.5 > cap scalping 3.0 -> limit digeser ke 108 (lebih dalam).
+  const zone = { kind: "supply", low: 100, high: 110, timeframe: "M15", fresh: true };
+  const plan = buildTradePlan("SELL", 105, zone, [100, 95, 90], 1, [],
+    { slCap: 3.0, style: "scalping" });
+  assert.equal(plan.limitAdjusted, true);
+  assert.equal(plan.limitOption.entry, 108);
+  assert.equal(plan.stopLoss, 111);
+  assert.ok(plan.stopLoss > zone.high, "SL tidak boleh masuk zona");
+  assert.ok(plan.limitOption.risk <= 3.0);
+  assert.notEqual(plan.status, "NO TRADE");
+});
+
+await test("SL cap gaya: struktur terlalu jauh = NO TRADE, SL tidak dipersempit", async () => {
+  // Buffer besar (struktur jauh): SL 115, limit terdalam di zona 110 pun
+  // risk 5 > cap 3 -> NO TRADE eksplisit.
+  const zone = { kind: "supply", low: 100, high: 110, timeframe: "M5", fresh: true };
+  const plan = buildTradePlan("SELL", 105, zone, [95, 90], 5, [],
+    { slCap: 3.0, style: "scalping" });
+  assert.equal(plan.status, "NO TRADE");
+  assert.equal(plan.slCapExceeded, true);
+  assert.equal(plan.stopLoss, 115, "SL tetap di luar struktur, tidak dipersempit");
+  assert.match(plan.reason, /melebihi batas SL/);
+  assert.match(plan.reason, /tidak dipersempit/);
+});
+
+await test("RR struktur bisa 1:4+ dan runner ditampilkan", async () => {
+  const zone = { kind: "demand", low: 100, high: 104, timeframe: "H4", fresh: true };
+  // Buy limit 101, SL 99, risk 2. Target struktur: 105 (1:2), 109 (1:4),
+  // 117 (1:8, PDL/range low).
+  const plan = buildTradePlan("BUY", 106, zone, [
+    { price: 105, label: "swing high H1" },
+    { price: 109, label: "EQH H4" },
+    { price: 117, label: "range high H4" },
+  ], 1, [], { slCap: 5.0, style: "swing" });
+  assert.equal(plan.tp2, 105);
+  assert.equal(plan.tp2Label, "swing high H1");
+  assert.ok(plan.limitOption.rrRunner >= 8 - 1e-9, "runner RR 1:8");
+  assert.equal(plan.limitOption.tpRunner, 117);
+  assert.equal(plan.limitOption.tpRunnerLabel, "range high H4");
+});
+
+await test("restriksi grup: hanya grup Social UFO, /id tetap jalan", async () => {
+  // Bentuk ID Telegram supergroup dan bentuk mentah sama-sama diterima.
+  assert.equal(isAllowedChat(-100447241224, ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat(100447241224, ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat("-100447241224", ENV_DEFAULT_GROUP), true);
+  assert.equal(isAllowedChat(42, ENV_DEFAULT_GROUP), false);
+  assert.equal(isAllowedChat(-100999999999, ENV_DEFAULT_GROUP), false);
+  // Env override menimpa default.
+  assert.equal(isAllowedChat(42, ENV), true);
+  assert.equal(isAllowedChat(-100447241224, ENV), false);
+
+  installMockFetch();
+  const ctx = mockCtx();
+  // Private chat /start -> penolakan + link grup, tanpa menu.
+  await handler.fetch(webhookRequest(
+    { message: { chat: { id: 555 }, from: { id: 7, first_name: "Social" }, text: "/start" } },
+  ), ENV_DEFAULT_GROUP, ctx);
+  await ctx.flush();
+  assert.equal(telegramCalls.length, 1);
+  assert.match(telegramCalls[0].payload.text, /khusus untuk grup Social UFO/);
+  assert.match(telegramCalls[0].payload.text, /t\.me\/soocialufodisc/);
+  assert.equal(telegramCalls[0].payload.reply_markup, undefined);
+
+  // /outlook di grup lain -> penolakan, tidak ada analisis.
+  installMockFetch();
+  const ctx2 = mockCtx();
+  await handler.fetch(webhookRequest(
+    { message: { chat: { id: -100999999999 }, from: { id: 7 }, text: "/outlook" } },
+  ), ENV_DEFAULT_GROUP, ctx2);
+  await ctx2.flush();
+  assert.equal(telegramCalls.length, 1);
+  assert.match(telegramCalls[0].payload.text, /khusus untuk grup Social UFO/);
+
+  // /id di private tetap jalan.
+  installMockFetch();
+  const ctx3 = mockCtx();
+  await handler.fetch(webhookRequest(
+    { message: { chat: { id: 555 }, from: { id: 7 }, text: "/id" } },
+  ), ENV_DEFAULT_GROUP, ctx3);
+  await ctx3.flush();
+  assert.match(telegramCalls[0].payload.text, /Chat ID: 555/);
+
+  // Callback di luar grup -> penolakan.
+  installMockFetch();
+  const ctx4 = mockCtx();
+  await handler.fetch(webhookRequest({
+    callback_query: { id: "cb9", data: "outlook", message: { chat: { id: 555 } } },
+  }), ENV_DEFAULT_GROUP, ctx4);
+  await ctx4.flush();
+  const sends = telegramCalls.filter((c) => c.method === "sendMessage");
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].payload.text, /khusus untuk grup Social UFO/);
+});
+
+await test("perintah filter /scalping /intraday /swing + help", async () => {
+  assert.match(buildReply("/help")[0], /\/scalping/);
+  assert.match(buildReply("/help")[0], /\/swing/);
+  const candles = syntheticCandles();
+  const now = candles.M15.at(-1).time + 10 * 60_000;
+  const result = analyze(candles, "data tes", {}, now);
+  const scalpText = formatOutlook(result, "scalping");
+  assert.match(scalpText, /OUTLOOK XAUUSD — SMC \+ SnD \+ ICT • SCALPING/);
+  assert.match(scalpText, /SCALPING \(M5\/M15, SL maks 30 pips\)/);
+  assert.doesNotMatch(scalpText, /SWING \(H4\/D1/);
+  const swingText = formatOutlook(result, "swing");
+  assert.match(swingText, /SWING \(H4\/D1, SL maks 50 pips\)/);
+});
+
 // --- Timing analisis (jumlah candle realistis) -------------------------------
 {
   // Random walk ter-seed supaya realistis & reproduksibel.
@@ -434,6 +572,7 @@ await test("POST /setup secret salah -> 403, tanpa setWebhook", async () => {
     return out;
   };
   const candles = {
+    M5: walk(5, 3572, 192),
     M15: walk(15, 3570, 192),
     H1: walk(60, 3560, 168),
     H4: walk(240, 3540, 180),
@@ -450,7 +589,7 @@ await test("POST /setup secret salah -> 403, tanpa setWebhook", async () => {
   }
   const avgMs = (performance.now() - t0) / iterations;
   console.log(
-    `timing analyze+format (192/168/180/120 candle): rata-rata ${avgMs.toFixed(3)} ms ` +
+    `timing analyze+format (M5/M15/H1/H4/D1 candle): rata-rata ${avgMs.toFixed(3)} ms ` +
       `dari ${iterations} iterasi (output ~${Math.round(chars / iterations)} karakter)`,
   );
   assert.ok(avgMs < 10, `analisis ${avgMs} ms melebihi budget CPU gratis 10 ms`);

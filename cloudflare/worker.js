@@ -12,12 +12,25 @@
 // - TWELVEDATA_API_KEY : opsional; bila diisi, data dari Twelve Data
 // - XAU_PRICE_OFFSET   : opsional; geser semua level harga, mis. "1.50"
 // - DATA_PROVIDER      : opsional; auto|biquote|twelvedata|binance
+// - ALLOWED_CHAT_IDS   : opsional; daftar chat ID dipisah koma. Default hanya
+//                        grup Social UFO (-100447241224).
 //
 // Route: GET / (health), POST /webhook, GET+POST /setup.
 // Jangan tulis token/secret langsung di kode ini.
 
 const MIN_RR = 2.0;
-const TIMEFRAMES = { M15: ["15m", 192], H1: ["1h", 168], H4: ["4h", 180], D1: ["1d", 120] };
+const TIMEFRAMES = {
+  M5: ["5m", 192], M15: ["15m", 192], H1: ["1h", 168], H4: ["4h", 180], D1: ["1d", 120],
+};
+
+// Gaya trading: zona peruntukan area + batas SL (1 poin XAU = 10 pips).
+const STYLES = {
+  scalping: { label: "SCALPING", icon: "⚡", timeframes: ["M5", "M15"], slCap: 3.0 },
+  intraday: { label: "INTRADAY", icon: "🎯", timeframes: ["M15", "H1"], slCap: 4.0 },
+  swing: { label: "SWING", icon: "🌊", timeframes: ["H4", "D1"], slCap: 5.0 },
+};
+const GROUP_LINK = "https://t.me/soocialufodisc";
+const DEFAULT_ALLOWED_CHAT_IDS = ["-100447241224"];
 
 // ---------------------------------------------------------------------------
 // Util format
@@ -139,7 +152,7 @@ async function fetchBiquoteQuote() {
   return data && typeof data === "object" ? data : {};
 }
 
-const TWELVE_INTERVAL = { "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day" };
+const TWELVE_INTERVAL = { "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day" };
 
 async function fetchTwelveData(interval, limit, apiKey) {
   const params = new URLSearchParams({
@@ -505,18 +518,34 @@ function buildEntryOption(direction, entry, stopLoss, targets) {
   // TP2 wajib target likuiditas dengan RR >= 1:2.
   const buy = direction === "BUY";
   const risk = Math.abs(entry - stopLoss);
-  const validTargets = targets
-    .filter((t) => (buy ? t > entry : t < entry))
-    .sort((a, b) => (buy ? a - b : b - a));
+  const norm = targets.map((t) =>
+    typeof t === "number" ? { price: t, label: null } : t,
+  );
+  const validLevels = norm
+    .filter((t) => (buy ? t.price > entry : t.price < entry))
+    .sort((a, b) => (buy ? a.price - b.price : b.price - a.price));
+  const validTargets = validLevels.map((t) => t.price);
+  const labelOf = (price) => {
+    const hit = validLevels.find((t) => t.price === price);
+    return hit ? hit.label : null;
+  };
   const rr = (target) =>
     target === null || target === undefined ? null : Math.abs(target - entry) / risk;
   const tp2Candidates = validTargets.filter((t) => rr(t) >= MIN_RR);
   const tp1Candidates = validTargets.filter((t) => rr(t) >= 1.0);
   const oneR = buy ? entry + risk : entry - risk;
-  const tp1 = tp1Candidates.length ? tp1Candidates[0] : oneR;
+  // TP1 parsial: target struktur pertama >= 1R yang belum mencapai TP2.
+  const tp2Price = tp2Candidates.length ? tp2Candidates[0] : null;
+  const partial = tp1Candidates.find((t) =>
+    tp2Price === null || (buy ? t < tp2Price : t > tp2Price));
+  const tp1 = partial !== undefined ? partial
+    : tp1Candidates.length ? tp1Candidates[0] : oneR;
   const neededTp2 = buy ? entry + MIN_RR * risk : entry - MIN_RR * risk;
   const tp2 = tp2Candidates.length ? tp2Candidates[0] : neededTp2;
   const tp3 = tp2Candidates.length > 1 ? tp2Candidates[1] : null;
+  // Runner: target struktur terjauh yang RR-nya >= 1:4 (bisa 1:8+).
+  const runnerCandidates = validTargets.filter((t) => rr(t) >= 4.0);
+  const tpRunner = runnerCandidates.length ? runnerCandidates.at(-1) : null;
   return {
     entry,
     stopLoss,
@@ -531,6 +560,12 @@ function buildEntryOption(direction, entry, stopLoss, targets) {
     // minimal yang dibutuhkan).
     rrOk: tp2Candidates.length > 0,
     neededTp2,
+    tp1Label: labelOf(tp1),
+    tp2Label: labelOf(tp2),
+    tp3Label: labelOf(tp3),
+    tpRunner,
+    rrRunner: rr(tpRunner),
+    tpRunnerLabel: labelOf(tpRunner),
   };
 }
 
@@ -551,10 +586,26 @@ export function buildTradePlan(
   const buy = direction === "BUY";
   const zoneWidth = entryZone.high - entryZone.low;
   const midpoint = zoneMid(entryZone); // 50% zona (consequent encroachment)
-  const limitEntry = buy
+  const stopLoss = buy ? entryZone.low - buffer : entryZone.high + buffer;
+  let limitEntry = buy
     ? entryZone.low + 0.25 * zoneWidth
     : entryZone.low + 0.75 * zoneWidth;
-  const stopLoss = buy ? entryZone.low - buffer : entryZone.high + buffer;
+  // Batas SL gaya trading: risk dari limit tidak boleh melebihi cap.
+  // Bila SL struktur terlalu jauh, limit digeser lebih dalam ke zona
+  // (harga lebih baik, peluang fill lebih kecil). SL TIDAK PERNAH
+  // dipersempit masuk ke dalam zona/struktur hanya demi cap.
+  const slCap = context.slCap || null;
+  let limitAdjusted = false;
+  let slCapExceeded = false;
+  if (slCap && Math.abs(limitEntry - stopLoss) > slCap) {
+    const deeper = buy ? stopLoss + slCap : stopLoss - slCap;
+    if (deeper >= entryZone.low && deeper <= entryZone.high) {
+      limitEntry = deeper;
+      limitAdjusted = true;
+    } else {
+      slCapExceeded = true;
+    }
+  }
   if (Math.abs(limitEntry - stopLoss) <= 0) throw new Error("Risk tidak valid");
 
   const limitOption = { ...buildEntryOption(direction, limitEntry, stopLoss, targets), midpoint };
@@ -575,6 +626,12 @@ export function buildTradePlan(
       rrTp2: rrAtMarket(limitOption.tp2),
       rrTp3: rrAtMarket(limitOption.tp3),
       rrOk: rrAtMarket(limitOption.tp2) >= MIN_RR,
+      tp1Label: limitOption.tp1Label,
+      tp2Label: limitOption.tp2Label,
+      tp3Label: limitOption.tp3Label,
+      tpRunner: limitOption.tpRunner,
+      rrRunner: rrAtMarket(limitOption.tpRunner),
+      tpRunnerLabel: limitOption.tpRunnerLabel,
     };
   }
 
@@ -623,7 +680,7 @@ export function buildTradePlan(
       `Utamakan ${limitName} ${fmt(limitEntry)} (RR ${rrText(limitOption)} ` +
       `vs market ${rrText(marketOption)}): harga masih di ${half}` +
       (wrongArea
-        ? ` dan di area ${buy ? "Premium" : "Discount"}, jadi entry sekarang ` +
+        ? ` dan di area ${buy ? "Premium" : "Discount"}, jadi entry di ${priceLabel} ` +
           `kurang ideal secara lokasi`
         : "") +
       `. Entry market hanya bila konfirmasi M5/M15 muncul dan harga mulai ` +
@@ -649,9 +706,17 @@ export function buildTradePlan(
     risk: limitOption.risk,
     rrTp2: limitOption.rrTp2,
     rrOk: limitOption.rrOk,
+    tp1Label: limitOption.tp1Label,
+    tp2Label: limitOption.tp2Label,
+    tp3Label: limitOption.tp3Label,
     limitOption,
     marketOption,
     midpoint,
+    slCap,
+    limitAdjusted,
+    slCapExceeded,
+    style: context.style || null,
+    counterTrend: Boolean(context.counterTrend),
     price,
     inZone,
     zonePositionPct,
@@ -659,6 +724,18 @@ export function buildTradePlan(
     confluence,
   };
 
+  if (slCapExceeded) {
+    return {
+      ...base,
+      status: "NO TRADE",
+      reason:
+        `SL struktur ${fmt(stopLoss)} berjarak ${fmt(limitOption.risk)} poin ` +
+        `(${Math.round(limitOption.risk * 10)} pips) dari limit ideal, ` +
+        `melebihi batas SL gaya ini ${fmt(slCap)} poin ` +
+        `(${Math.round(slCap * 10)} pips), dan limit lebih dalam pun ` +
+        `tidak cukup. SL tidak dipersempit masuk zona — setup ini dilewati.`,
+    };
+  }
   if (!limitOption.rrOk) {
     return {
       ...base,
@@ -729,12 +806,17 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
     String(quote.marketState || "").toLowerCase() === "closed" || staleMinutes > 90;
 
   const structures = {};
-  for (const tf of ["M15", "H1", "H4", "D1"]) structures[tf] = structure(candlesByTf[tf]);
+  for (const tf of ["M5", "M15", "H1", "H4", "D1"]) {
+    if (candlesByTf[tf] && candlesByTf[tf].length >= 10) {
+      structures[tf] = structure(candlesByTf[tf]);
+    }
+  }
   const atrH1 = atr(h1);
   const atrM15 = atr(m15);
 
   const zones = [];
-  for (const tf of ["H4", "H1", "M15"]) {
+  for (const tf of ["D1", "H4", "H1", "M15", "M5"]) {
+    if (!candlesByTf[tf]) continue;
     zones.push(...findOrderBlocks(candlesByTf[tf], tf));
     zones.push(...findFvgs(candlesByTf[tf], tf));
   }
@@ -784,21 +866,38 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
   else if (score < 0) bias = "Bearish lemah";
   else bias = "Netral / range";
 
-  // Target likuiditas.
+  // Target likuiditas berlabel struktur: swing, EQH/EQL, PDH/PDL,
+  // ekstrem dealing range, dan zona lawan (supply/demand).
   const tolerance = Math.max(0.1 * atrH1, 0.5);
-  let buyTargets = [];
-  let sellTargets = [];
-  for (const tf of ["H4", "H1", "M15"]) {
+  let buyLevels = [];
+  let sellLevels = [];
+  for (const tf of ["D1", "H4", "H1", "M15", "M5"]) {
+    if (!structures[tf]) continue;
     const swings = structures[tf].swings;
-    buyTargets.push(...swings.filter((s) => s.kind === "high").map((s) => s.price));
-    sellTargets.push(...swings.filter((s) => s.kind === "low").map((s) => s.price));
-    buyTargets.push(...equalLevels(swings, "high", tolerance));
-    sellTargets.push(...equalLevels(swings, "low", tolerance));
+    buyLevels.push(...swings.filter((x) => x.kind === "high")
+      .map((x) => ({ price: x.price, label: `swing high ${tf}` })));
+    sellLevels.push(...swings.filter((x) => x.kind === "low")
+      .map((x) => ({ price: x.price, label: `swing low ${tf}` })));
+    buyLevels.push(...equalLevels(swings, "high", tolerance)
+      .map((price) => ({ price, label: `EQH ${tf}` })));
+    sellLevels.push(...equalLevels(swings, "low", tolerance)
+      .map((price) => ({ price, label: `EQL ${tf}` })));
   }
   if (d1.length >= 2) {
-    buyTargets.push(d1.at(-2).high); // PDH
-    sellTargets.push(d1.at(-2).low); // PDL
+    buyLevels.push({ price: d1.at(-2).high, label: "PDH" });
+    sellLevels.push({ price: d1.at(-2).low, label: "PDL" });
   }
+  buyLevels.push({ price: range.high, label: "range high H4" });
+  sellLevels.push({ price: range.low, label: "range low H4" });
+  for (const z of zones.filter((z) => z.fresh)) {
+    if (z.kind === "supply" || z.kind === "bearish_fvg") {
+      buyLevels.push({ price: z.low, label: `supply ${z.timeframe}` });
+    } else {
+      sellLevels.push({ price: z.high, label: `demand ${z.timeframe}` });
+    }
+  }
+  let buyTargets = buyLevels.map((t) => t.price);
+  let sellTargets = sellLevels.map((t) => t.price);
   // Gabungkan target berdekatan supaya TP1/TP2/TP3 tidak menumpuk.
   const minGap = Math.max(2.0, 0.15 * atrH1);
   const cluster = (targets, reverse) => {
@@ -811,8 +910,20 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
     }
     return kept;
   };
-  buyTargets = cluster(buyTargets.filter((t) => t > price), false);
-  sellTargets = cluster(sellTargets.filter((t) => t < price), true);
+  const clusterLevels = (levels, reverse) => {
+    const kept = [];
+    const sorted = levels
+      .map((t) => ({ price: Math.round(t.price * 100) / 100, label: t.label }))
+      .sort((a, b) => (reverse ? b.price - a.price : a.price - b.price));
+    for (const level of sorted) {
+      if (kept.every((k) => Math.abs(level.price - k.price) >= minGap)) kept.push(level);
+    }
+    return kept;
+  };
+  const buyTargetLevels = clusterLevels(buyLevels.filter((t) => t.price > price), false);
+  const sellTargetLevels = clusterLevels(sellLevels.filter((t) => t.price < price), true);
+  buyTargets = buyTargetLevels.map((t) => t.price);
+  sellTargets = sellTargetLevels.map((t) => t.price);
 
   // Equal highs/lows (EQH/EQL) terdekat untuk ditampilkan sebagai likuiditas.
   const eqHighsAll = [];
@@ -824,75 +935,170 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
   const equalHighs = cluster(eqHighsAll.filter((t) => t > price), false).slice(0, 3);
   const equalLows = cluster(eqLowsAll.filter((t) => t < price), true).slice(0, 3);
 
-  // Rencana utama mengikuti bias; bias lemah tetap diberi skenario kondisional.
+  // Rencana per gaya trading. Area menentukan gaya: zona M5/M15 =
+  // scalping (SL maks 30 pips), M15/H1 = intraday (40 pips),
+  // H4/D1 = swing (50 pips). 1 poin XAU = 10 pips.
+  const zoneNow = killzone(nowMs);
   const buy = score >= 0;
   const direction = buy ? "BUY" : "SELL";
-  const maxDistance = Math.max(2.5 * atrH1, 15.0);
-  const entryZone = nearestZone(
-    zones,
-    buy ? ["demand", "bullish_fvg"] : ["supply", "bearish_fvg"],
-    price,
-    buy,
-    maxDistance,
-  );
+  const weakBias = Math.abs(score) < 2;
+  const styleBuffer = {
+    scalping: Math.max(0.25 * atrM15, 0.8),
+    intraday: Math.max(0.35 * atrM15, 1.5),
+    swing: Math.max(0.4 * atrH1, 2.0),
+  };
+  const styleMaxDistance = {
+    scalping: Math.max(1.5 * atrM15, 8),
+    intraday: Math.max(2.5 * atrH1, 15),
+    swing: Math.max(4 * atrH1, 30),
+  };
+  const baseConfluence = (zone, dirBuy) => {
+    const list = [];
+    if (structures.H4.trend === (dirBuy ? "bullish" : "bearish")) list.push("Struktur H4 searah bias");
+    if (structures.H1.trend === (dirBuy ? "bullish" : "bearish")) list.push("Struktur H1 searah bias");
+    if (sweep && sweep.direction === (dirBuy ? "bullish" : "bearish")) list.push("Liquidity sweep mendukung");
+    if (zone && (zone.kind === "demand" || zone.kind === "supply")) list.push(`Order Block / zona SnD ${zone.timeframe}`);
+    if (zone && zone.kind.includes("fvg")) list.push(`FVG ${zone.timeframe}`);
+    if (dirBuy && !premium) list.push("Harga di area Discount");
+    if (!dirBuy && premium) list.push("Harga di area Premium");
+    if (zoneNow.includes("killzone") && !zoneNow.includes("Di luar") && !marketClosed) list.push(zoneNow);
+    return list;
+  };
 
-  const confluence = [];
-  if (structures.H4.trend === (buy ? "bullish" : "bearish")) {
-    confluence.push("Struktur H4 searah bias");
-  }
-  if (structures.H1.trend === (buy ? "bullish" : "bearish")) {
-    confluence.push("Struktur H1 searah bias");
-  }
-  if (sweep && sweep.direction === (buy ? "bullish" : "bearish")) {
-    confluence.push("Liquidity sweep mendukung");
-  }
-  if (entryZone && (entryZone.kind === "demand" || entryZone.kind === "supply")) {
-    confluence.push(`Order Block / zona SnD ${entryZone.timeframe}`);
-  }
-  if (entryZone && entryZone.kind.includes("fvg")) {
-    confluence.push(`FVG ${entryZone.timeframe}`);
-  }
-  if (buy && !premium) confluence.push("Harga di area Discount");
-  if (!buy && premium) confluence.push("Harga di area Premium");
-  const zoneNow = killzone(nowMs);
-  if (zoneNow.includes("killzone") && !zoneNow.includes("Di luar") && !marketClosed) {
-    confluence.push(zoneNow);
-  }
-
-  let plan = null;
-  if (entryZone) {
-    const buffer = Math.max(0.35 * atrM15, 1.5);
-    plan = buildTradePlan(
-      direction,
-      price,
-      entryZone,
-      buy ? buyTargets : sellTargets,
-      buffer,
-      confluence,
-      { premium, marketClosed },
-    );
-    if (Math.abs(score) < 2 && plan.status !== "NO TRADE") {
-      plan.status = "NO TRADE";
-      plan.reason =
-        "Bias belum cukup kuat (skor konfluensi rendah). " +
-        "Level di bawah hanya skenario kondisional, tunggu struktur " +
-        "H1/M15 searah dulu.";
+  const buildStylePlan = (styleKey, dirBuy, counterTrend) => {
+    const cfg = STYLES[styleKey];
+    const kinds = dirBuy ? ["demand", "bullish_fvg"] : ["supply", "bearish_fvg"];
+    const candidates = zones
+      .filter((z) => z.fresh && kinds.includes(z.kind) && cfg.timeframes.includes(z.timeframe))
+      .filter((z) => Math.abs(price - zoneMid(z)) <= styleMaxDistance[styleKey])
+      .sort((a, b) => Math.abs(price - zoneMid(a)) - Math.abs(price - zoneMid(b)))
+      .slice(0, 6);
+    if (!candidates.length) return null;
+    let best = null;
+    for (const zone of candidates) {
+      const candidate = buildTradePlan(
+        dirBuy ? "BUY" : "SELL", price, zone,
+        dirBuy ? buyTargetLevels : sellTargetLevels,
+        styleBuffer[styleKey], baseConfluence(zone, dirBuy),
+        { premium, marketClosed, slCap: cfg.slCap, style: styleKey, counterTrend },
+      );
+      if (!best) best = candidate;
+      if (candidate.status !== "NO TRADE") { best = candidate; break; }
+      // Simpan alasan NO TRADE yang paling informatif (cap/RR).
+      if (candidate.slCapExceeded && !best.slCapExceeded) best = candidate;
     }
-    if ((buy && premium) || (!buy && !premium)) {
+    return best;
+  };
+
+  const stylePlans = {};
+  for (const styleKey of Object.keys(STYLES)) {
+    let stylePlan = buildStylePlan(styleKey, buy, false);
+    if (!stylePlan || stylePlan.status === "NO TRADE") {
+      // Coba arah lawan, dilabeli jelas counter-trend.
+      const counter = buildStylePlan(styleKey, !buy, true);
+      if (counter && counter.status !== "NO TRADE" && !weakBias) {
+        counter.reason =
+          "Counter-trend melawan bias utama — hanya untuk trader agresif " +
+          "dengan konfirmasi kuat, ukuran posisi lebih kecil. " + counter.reason;
+        stylePlan = counter;
+      }
+    }
+    if (stylePlan && weakBias && stylePlan.status !== "NO TRADE") {
+      stylePlan.status = "NO TRADE";
+      stylePlan.reason =
+        "Bias belum cukup kuat (skor konfluensi rendah). Level ini hanya " +
+        "skenario kondisional, tunggu struktur H1/M15 searah dulu. " +
+        stylePlan.reason;
+    }
+    if (stylePlan && marketClosed && stylePlan.status !== "NO TRADE") {
+      stylePlan.status = "TUNGGU MARKET OPEN";
+    }
+    stylePlans[styleKey] = stylePlan;
+  }
+
+  // Plan utama = gaya valid terbaik (utamakan intraday, lalu scalping,
+  // lalu swing; harga di zona dan RR besar jadi nilai tambah).
+  const styleScore = (plan) =>
+    !plan ? -99
+    : (plan.status === "NO TRADE" ? 0 : 10) +
+      (plan.inZone ? 3 : 0) +
+      Math.min(plan.rrTp2 || 0, 4) +
+      (plan.counterTrend ? -4 : 0);
+  let primaryStyle = "intraday";
+  for (const key of ["scalping", "intraday", "swing"]) {
+    if (styleScore(stylePlans[key]) > styleScore(stylePlans[primaryStyle])) {
+      primaryStyle = key;
+    }
+  }
+  let plan = stylePlans[primaryStyle];
+  if (!plan) {
+    plan = stylePlans.scalping || stylePlans.swing || null;
+    if (plan) primaryStyle = plan.style;
+  }
+  if (plan) {
+    const planBuy = plan.direction === "BUY";
+    if ((planBuy && premium) || (!planBuy && !premium)) {
       const area = premium ? "Premium" : "Discount";
-      const ideal = buy ? "Discount" : "Premium";
+      const ideal = planBuy ? "Discount" : "Premium";
       plan.reason +=
-        ` Hati-hati: harga di area ${area}, ${direction} idealnya ` +
+        ` Hati-hati: harga di area ${area}, ${plan.direction} idealnya ` +
         `menunggu retrace ke area ${ideal}/equilibrium dulu.`;
     }
     if (marketClosed && plan.status !== "NO TRADE") {
-      plan.status = "TUNGGU MARKET OPEN";
       plan.reason +=
         " Market sedang tutup, jadi ini rencana persiapan saja, bukan " +
         "instruksi entry — validasi ulang zona dan harga saat market " +
         "buka, waspada gap/spread di open, dan pending limit hanya " +
         "dipasang setelah revalidasi itu.";
     }
+  }
+
+  // Catatan ahli: baca likuiditas, lokasi, timing, invalidasi.
+  const expertNotes = [];
+  if (sweep) {
+    expertNotes.push(
+      `${sweep.label} — likuiditas di level itu sudah diambil; ` +
+      `reaksi sesudahnya lebih penting daripada levelnya sendiri.`,
+    );
+  } else if (equalHighs.length || equalLows.length) {
+    const eq = buy ? equalHighs[0] : equalLows[0];
+    if (eq) {
+      expertNotes.push(
+        `${buy ? "EQH" : "EQL"} di ${fmt(eq)} adalah magnet likuiditas ` +
+        `(inducement) — harga sering menyapu level seperti ini dulu ` +
+        `sebelum bergerak ke arah sebenarnya.`,
+      );
+    }
+  }
+  expertNotes.push(
+    premium
+      ? `Harga di Premium (${positionPct.toFixed(0)}% dealing range H4): ` +
+        `lokasi mahal untuk buy, wajar untuk mencari sell di zona supply.`
+      : `Harga di Discount (${positionPct.toFixed(0)}% dealing range H4): ` +
+        `lokasi murah untuk buy, sell di sini melawan lokasi.`,
+  );
+  if (displacement) {
+    expertNotes.push(
+      `${displacement.label} — displacement menandakan order institusi ` +
+      `masuk; FVG yang ditinggalkannya adalah area entry yang dicari.`,
+    );
+  }
+  expertNotes.push(
+    marketClosed
+      ? "Market tutup: jangan pasang pending membabi buta. Tunggu open, " +
+        "lihat gap dan sweep pertama di killzone, baru validasi zona."
+      : zoneNow.includes("killzone") && !zoneNow.includes("Di luar")
+        ? `${zoneNow}: jendela manipulasi + distribusi ICT. Sweep di ` +
+          `jendela ini, lalu entry searah bias, adalah setup klasiknya.`
+        : "Di luar killzone utama: gerakan cenderung lambat dan penuh " +
+          "inducement. Sabar menunggu London/New York lebih baik daripada " +
+          "memaksa entry di tengah range.",
+  );
+  if (plan && plan.status !== "NO TRADE") {
+    expertNotes.push(
+      `Invalidasi plan utama: close H1 menembus ${fmt(plan.stopLoss)}. ` +
+        `Di luar itu, bias dan zona harus dinilai ulang, bukan ditambah posisi.`,
+    );
   }
 
   return {
@@ -916,7 +1122,12 @@ export function analyze(candlesByTf, source, quote = {}, nowMs = Date.now()) {
     bias,
     buyTargets,
     sellTargets,
+    buyTargetLevels,
+    sellTargetLevels,
     plan,
+    stylePlans,
+    primaryStyle,
+    expertNotes,
     killzone: zoneNow,
     pdh: d1.length >= 2 ? d1.at(-2).high : null,
     pdl: d1.length >= 2 ? d1.at(-2).low : null,
@@ -935,9 +1146,58 @@ function zoneText(zone) {
   return `${names[zone.kind]} ${zone.timeframe}: ${fmt(zone.low)} – ${fmt(zone.high)}`;
 }
 
-export function formatOutlook(result) {
+function pips(points) {
+  return Math.round(points * 10);
+}
+
+function stylePlanLines(result, styleKey) {
+  const cfg = STYLES[styleKey];
+  const plan = result.stylePlans ? result.stylePlans[styleKey] : null;
+  const head = `${cfg.icon} ${cfg.label} (${cfg.timeframes.join("/")}, SL maks ` +
+    `${pips(cfg.slCap)} pips)`;
+  if (!plan) {
+    return [`${head}: ⛔ NO TRADE — belum ada zona fresh ${cfg.timeframes.join("/")} ` +
+      `yang dekat untuk gaya ini.`];
+  }
+  if (plan.status === "NO TRADE") {
+    return [`${head}: ⛔ NO TRADE ${plan.direction}` +
+      `${plan.counterTrend ? " (counter-trend)" : ""} — ${plan.reason}`];
+  }
+  const limit = plan.limitOption;
+  const tpText = (label, target, rr, tpLabel) =>
+    target === null || target === undefined
+      ? null
+      : `${label} ${fmt(target)}${tpLabel ? ` (${tpLabel})` : ""} RR 1:${rr.toFixed(2)}`;
+  const tps = [
+    tpText("TP1", limit.tp1, limit.rrTp1, limit.tp1Label),
+    tpText("TP2", limit.tp2, limit.rrTp2, limit.tp2Label),
+    tpText("TP3", limit.tp3, limit.rrTp3, limit.tp3Label),
+  ].filter(Boolean).join(" • ");
+  const lines = [
+    `${head}: ${plan.direction === "BUY" ? "🟢" : "🔴"} ${plan.direction}` +
+      `${plan.counterTrend ? " (counter-trend)" : ""} — ${plan.status} ` +
+      `(Grade ${planGrade(plan)})`,
+    `  Zona ${zoneText(plan.entryZone)}`,
+    `  Limit ${fmt(limit.entry)}${plan.limitAdjusted ? " (digeser lebih dalam agar SL dalam batas)" : ""} • ` +
+      `SL ${fmt(plan.stopLoss)} (${fmt(limit.risk)} poin / ${pips(limit.risk)} pips)`,
+    `  ${tps}`,
+  ];
+  if (limit.tpRunner && limit.rrRunner >= 4) {
+    lines.push(
+      `  🏃 Runner ${fmt(limit.tpRunner)}` +
+        `${limit.tpRunnerLabel ? ` (${limit.tpRunnerLabel})` : ""} ` +
+        `RR 1:${limit.rrRunner.toFixed(2)} — sisakan sebagian posisi untuk target struktur ini.`,
+    );
+  }
+  return lines;
+}
+
+export function formatOutlook(result, styleFilter = null) {
   const lines = [];
-  lines.push("🛸 OUTLOOK XAUUSD — SMC + SnD + ICT");
+  lines.push(
+    "🛸 OUTLOOK XAUUSD — SMC + SnD + ICT" +
+      (styleFilter ? ` • ${STYLES[styleFilter].label}` : ""),
+  );
   lines.push(`🕐 ${fmtWita(result.now, true)} WITA • ${result.killzone}`);
   lines.push(`💰 Harga: ${fmt(result.price)}  |  Sumber: ${result.source}`);
   if (result.marketClosed) {
@@ -958,12 +1218,6 @@ export function formatOutlook(result) {
         ? ` • ${[s.H1.event, s.M15.event].filter(Boolean).join(" • ")}`
         : ""),
   );
-  lines.push("📐 Struktur per timeframe:");
-  for (const tf of ["D1", "H4", "H1", "M15"]) {
-    const item = result.structures[tf];
-    const event = item.event ? ` • ${item.event}` : "";
-    lines.push(`• ${tf}: ${item.label}${event}`);
-  }
   const rng = result.range;
   const area = result.premium ? "Premium" : "Discount";
   lines.push(
@@ -993,11 +1247,11 @@ export function formatOutlook(result) {
   const demand = fresh
     .filter((z) => z.kind === "demand" || z.kind === "bullish_fvg")
     .sort(byDistance)
-    .slice(0, 2);
+    .slice(0, 1);
   const supply = fresh
     .filter((z) => z.kind === "supply" || z.kind === "bearish_fvg")
     .sort(byDistance)
-    .slice(0, 2);
+    .slice(0, 1);
   if (demand.length || supply.length) {
     lines.push("");
     lines.push("🧱 Zona SnD / OB / FVG terdekat:");
@@ -1006,7 +1260,16 @@ export function formatOutlook(result) {
   }
 
   lines.push("");
-  const plan = result.plan;
+  lines.push("🗺️ Peta gaya trading (1 poin = 10 pips):");
+  for (const key of Object.keys(STYLES)) {
+    if (styleFilter && key !== styleFilter) continue;
+    lines.push(...stylePlanLines(result, key));
+  }
+
+  lines.push("");
+  const plan = styleFilter
+    ? (result.stylePlans && result.stylePlans[styleFilter]) || null
+    : result.plan;
   if (!plan) {
     lines.push("⛔ NO TRADE — belum ada zona entry fresh yang dekat.");
     lines.push("Tunggu harga masuk zona SnD/OB/FVG atau struktur baru terbentuk.");
@@ -1016,22 +1279,25 @@ export function formatOutlook(result) {
       plan.status === "VALID" ? "VALID — TUNGGU KONFIRMASI M5/M15" : plan.status;
     lines.push(
       `${icon} TRADE PLAN ${plan.direction} — ${statusText} ` +
-        `(Grade ${planGrade(plan)}, konfluensi ${plan.confluence.length})`,
+        `(Grade ${planGrade(plan)}, konfluensi ${plan.confluence.length}` +
+        `${plan.style ? `, gaya ${STYLES[plan.style].label}` : ""}` +
+        `${plan.counterTrend ? ", counter-trend" : ""})`,
     );
     lines.push(`• Zona entry: ${zoneText(plan.entryZone)}`);
     const buy = plan.direction === "BUY";
     const limit = plan.limitOption;
     const market = plan.marketOption;
-    const rrLine = (label, target, rr, suffix = "") =>
+    const rrLine = (label, target, rr, suffix = "", tpLabel = null) =>
       target === null || target === undefined
         ? null
-        : `• ${label}: ${fmt(target)}  (RR 1:${rr.toFixed(2)}${suffix})`;
+        : `• ${label}: ${fmt(target)}${tpLabel ? ` (${tpLabel})` : ""}  ` +
+          `(RR 1:${rr.toFixed(2)}${suffix})`;
     const tpLines = (option, isLimit) => {
       const out = [];
-      const tp1 = rrLine("TP1", option.tp1, option.rrTp1, ", parsial/BE");
+      const tp1 = rrLine("TP1", option.tp1, option.rrTp1, ", parsial/BE", option.tp1Label);
       if (tp1) out.push(tp1);
       if (option.rrOk) {
-        out.push(rrLine("TP2", option.tp2, option.rrTp2, " ✅ min 1:2"));
+        out.push(rrLine("TP2", option.tp2, option.rrTp2, " ✅ min 1:2", option.tp2Label));
       } else if (isLimit) {
         out.push(
           `• TP2 minimal dibutuhkan: ${fmt(option.neededTp2)} (RR 1:2.00) — ` +
@@ -1042,8 +1308,14 @@ export function formatOutlook(result) {
           rrLine("TP2", option.tp2, option.rrTp2, " ⛔ di bawah min 1:2"),
         );
       }
-      const tp3 = rrLine("TP3", option.tp3, option.rrTp3);
+      const tp3 = rrLine("TP3", option.tp3, option.rrTp3, "", option.tp3Label);
       if (tp3) out.push(tp3);
+      if (option.tpRunner && option.rrRunner >= 4) {
+        out.push(
+          rrLine("🏃 Runner", option.tpRunner, option.rrRunner,
+            " — target struktur jauh, sisakan sebagian posisi", option.tpRunnerLabel),
+        );
+      }
       return out;
     };
 
@@ -1058,13 +1330,15 @@ export function formatOutlook(result) {
         `(${buy ? "25%" : "75%"} zona; alternatif 50%/CE ${fmt(plan.midpoint)})`,
     );
     lines.push(
-      `• Risk: ${fmt(limit.risk)} poin = $${fmt(limit.risk)} per 0.01 lot`,
+      `• Risk: ${fmt(limit.risk)} poin (${pips(limit.risk)} pips` +
+        `${plan.slCap ? `, batas gaya ini ${pips(plan.slCap)} pips` : ""}) ` +
+        `= $${fmt(limit.risk)} per 0.01 lot` +
+        `${plan.limitAdjusted ? " • limit digeser lebih dalam agar SL tetap di luar struktur tapi dalam batas" : ""}`,
     );
     lines.push(...tpLines(limit, true));
     lines.push(
-      "• Catatan fill: limit lebih dalam = harga & RR lebih baik, tapi " +
-        "peluang terisi lebih kecil — bisa saja harga berbalik sebelum " +
-        "menyentuh limit. Itu tradeoff-nya, bukan kegagalan plan.",
+      "• Catatan fill: limit lebih dalam = RR lebih baik, peluang terisi " +
+        "lebih kecil. Itu tradeoff-nya, bukan kegagalan plan.",
     );
     lines.push("");
     if (result.marketClosed) {
@@ -1085,7 +1359,8 @@ export function formatOutlook(result) {
       );
     }
     lines.push(
-      `• Risk: ${fmt(market.risk)} poin = $${fmt(market.risk)} per 0.01 lot`,
+      `• Risk: ${fmt(market.risk)} poin (${pips(market.risk)} pips) ` +
+        `= $${fmt(market.risk)} per 0.01 lot`,
     );
     lines.push(...tpLines(market, false));
     if (!plan.inZone) {
@@ -1111,15 +1386,10 @@ export function formatOutlook(result) {
     lines.push(`• Catatan: ${plan.reason}`);
   }
 
-  if (result.buyTargets.length || result.sellTargets.length) {
+  if (result.expertNotes && result.expertNotes.length) {
     lines.push("");
-    lines.push("🎯 Likuiditas terdekat:");
-    if (result.buyTargets.length) {
-      lines.push("• Buy-side (atas): " + result.buyTargets.slice(0, 3).map(fmt).join(", "));
-    }
-    if (result.sellTargets.length) {
-      lines.push("• Sell-side (bawah): " + result.sellTargets.slice(0, 3).map(fmt).join(", "));
-    }
+    lines.push("🧠 Catatan ahli:");
+    for (const note of result.expertNotes) lines.push(`• ${note}`);
   }
 
   lines.push("");
@@ -1130,9 +1400,9 @@ export function formatOutlook(result) {
   return lines.join("\n");
 }
 
-export async function getOutlookText(env) {
+export async function getOutlookText(env, styleFilter = null) {
   const { candles, source, quote } = await fetchAll(env);
-  return formatOutlook(analyze(candles, source, quote));
+  return formatOutlook(analyze(candles, source, quote), styleFilter);
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,6 +1413,11 @@ function menuKeyboard() {
   return {
     inline_keyboard: [
       [{ text: "📈 Outlook XAUUSD", callback_data: "outlook" }],
+      [
+        { text: "⚡ Scalping", callback_data: "style:scalping" },
+        { text: "🎯 Intraday", callback_data: "style:intraday" },
+        { text: "🌊 Swing", callback_data: "style:swing" },
+      ],
       [
         { text: "ℹ️ Tentang", callback_data: "about" },
         { text: "❓ Bantuan", callback_data: "help" },
@@ -1160,7 +1435,10 @@ const HELP_TEXT =
   "/ping — cek bot aktif\n" +
   "/echo <teks> — ulangi teks kamu\n" +
   "/id — lihat ID user & chat\n" +
-  "/outlook — outlook XAUUSD SMC + SnD + ICT (entry/SL/TP, RR min 1:2)\n" +
+  "/outlook — outlook XAUUSD SMC + SnD + ICT (scalping/intraday/swing, entry/SL/TP, RR min 1:2)\n" +
+  "/scalping — outlook gaya scalping (SL maks 30 pips)\n" +
+  "/intraday — outlook gaya intraday (SL maks 40 pips)\n" +
+  "/swing — outlook gaya swing (SL maks 50 pips)\n" +
   "/lot <balance> <risiko%> <entry> <sl> — hitung lot XAUUSD\n" +
   "Contoh: /lot 1000 1 3577 3572";
 
@@ -1195,7 +1473,10 @@ export function buildReply(text, firstName = "teman", userId = null, chatId = nu
     return [argument, null];
   }
   if (command === "/id") return [`User ID: ${userId}\nChat ID: ${chatId}`, null];
-  if (command === "/outlook" || command === "/xau" || command === "/gold") {
+  if (
+    command === "/outlook" || command === "/xau" || command === "/gold" ||
+    command === "/scalping" || command === "/intraday" || command === "/swing"
+  ) {
     return ["Sebentar, aku ambil data XAUUSD dan analisis dulu… 📈", null];
   }
   if (command === "/lot") {
@@ -1292,11 +1573,37 @@ async function sendMessage(token, chatId, text, replyMarkup = null) {
   }
 }
 
-async function sendOutlook(env, chatId) {
+// Bot hanya untuk grup Social UFO. ALLOWED_CHAT_IDS (koma) menimpa default.
+// Bentuk -100447241224 dan 100447241224 sama-sama diterima.
+export function allowedChatIds(env) {
+  const raw = String(env.ALLOWED_CHAT_IDS || "").trim();
+  const configured = raw
+    ? raw.split(",").map((x) => x.trim()).filter(Boolean)
+    : DEFAULT_ALLOWED_CHAT_IDS;
+  const set = new Set();
+  for (const id of configured) {
+    set.add(id);
+    if (id.startsWith("-")) set.add(id.slice(1));
+    else if (/^\d+$/.test(id)) set.add(`-${id}`);
+  }
+  return set;
+}
+
+export function isAllowedChat(chatId, env) {
+  if (chatId === undefined || chatId === null) return false;
+  return allowedChatIds(env).has(String(chatId));
+}
+
+const GROUP_ONLY_TEXT =
+  "🛸 Bot ini khusus untuk grup Social UFO ya.\n" +
+  "Outlook XAUUSD-nya hanya dibagikan di sana. Gabung di sini: " +
+  GROUP_LINK;
+
+async function sendOutlook(env, chatId, styleFilter = null) {
   const token = env.TELEGRAM_BOT_TOKEN;
   await sendMessage(token, chatId, "Sebentar, aku ambil data XAUUSD dan analisis dulu… 📈");
   try {
-    await sendMessage(token, chatId, await getOutlookText(env), menuKeyboard());
+    await sendMessage(token, chatId, await getOutlookText(env, styleFilter), menuKeyboard());
   } catch (err) {
     console.error("Gagal membuat outlook XAUUSD", err);
     await sendMessage(
@@ -1322,8 +1629,13 @@ export async function handleUpdate(update, env) {
       console.error("Gagal menjawab callback query", err);
     }
     if (chatId !== undefined && chatId !== null) {
-      if (callback.data === "outlook") {
+      if (!isAllowedChat(chatId, env)) {
+        await sendMessage(token, chatId, GROUP_ONLY_TEXT);
+      } else if (callback.data === "outlook") {
         await sendOutlook(env, chatId);
+      } else if (String(callback.data || "").startsWith("style:")) {
+        const style = String(callback.data).slice(6);
+        await sendOutlook(env, chatId, STYLES[style] ? style : null);
       } else {
         const [reply, keyboard] = buildCallbackReply(callback.data || "");
         await sendMessage(token, chatId, reply, keyboard);
@@ -1339,8 +1651,23 @@ export async function handleUpdate(update, env) {
   const sender = message.from || {};
   const text = String(message.text || "").trim();
   const command = text ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+  // /id tetap jalan di mana saja (hanya menampilkan ID chat itu sendiri,
+  // supaya admin bisa verifikasi ID grup). Selain itu khusus grup Social UFO.
+  if (!isAllowedChat(chatId, env) && command !== "/id") {
+    if (command.startsWith("/")) {
+      await sendMessage(token, chatId, GROUP_ONLY_TEXT);
+    }
+    return;
+  }
+  const styleCommands = {
+    "/scalping": "scalping", "/intraday": "intraday", "/swing": "swing",
+  };
   if (command === "/outlook" || command === "/xau" || command === "/gold") {
     await sendOutlook(env, chatId);
+    return;
+  }
+  if (styleCommands[command]) {
+    await sendOutlook(env, chatId, styleCommands[command]);
     return;
   }
   const [reply, keyboard] = buildReply(
