@@ -132,6 +132,16 @@ bisa lambat. Biar tetap bangun, ping alamat `/` tiap 10 menit memakai
 layanan cron gratis (mis. cron-job.org); satu service yang bangun terus
 memakai sekitar 720–744 dari 750 jam gratis per bulan.
 
+## Deploy gratis di Cloudflare Workers (tanpa kartu)
+
+Versi JavaScript satu file ada di folder `cloudflare/` (`worker.js`),
+dengan output SMC + SnD + ICT profesional dan filter RR minimal 1:2.
+Panduan lengkapnya di `cloudflare/README.md`. Ringkasnya: buat Worker,
+hubungkan repo ini lewat Settings → Builds (branch `main`, deploy command
+`cd cloudflare && npx wrangler deploy`), isi secret `TELEGRAM_BOT_TOKEN`
+dan `WEBHOOK_SECRET` di Settings → Variables and Secrets, lalu buka
+`https://<worker>.workers.dev/setup` untuk mengaktifkan webhook.
+
 ## Tes
 
 ```bash
