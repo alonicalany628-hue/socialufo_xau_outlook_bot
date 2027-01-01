@@ -1,0 +1,78 @@
+# Socialufo XAU Outlook Bot — Cloudflare Worker
+
+Versi Cloudflare Worker (JavaScript, satu file `worker.js`, tanpa library)
+dari bot outlook XAUUSD SMC + Supply & Demand + ICT. Gratis dan **tanpa
+kartu kredit**. Bot jalan mode webhook: hanya aktif saat Telegram mengirim
+pesan, jadi tidak ada server yang harus nyala terus.
+
+Fitur sama seperti versi Python: `/start` `/menu` `/help` `/ping` `/echo`
+`/id`, `/outlook` (alias `/xau`, `/gold`) dengan bias HTF/LTF, struktur
+BOS/CHoCH, likuiditas (EQH/EQL, PDH/PDL, sweep), displacement, FVG, order
+block/zona SnD, premium/discount, killzone ICT, dan trade plan lengkap
+entry/zona entry, SL, TP1/TP2/TP3 beserta RR tiap TP. Filter ketat:
+**TP2 wajib RR minimal 1:2**, kalau tidak ada target likuiditas sejauh itu
+statusnya **NO TRADE**. Ada juga `/lot <balance> <risiko%> <entry> <sl>`.
+
+## Cara deploy (dari HP/browser, tanpa install apa pun)
+
+1. Buat akun gratis di [dash.cloudflare.com](https://dash.cloudflare.com)
+   (cukup email, tidak diminta kartu).
+2. Di dashboard, buka **Workers & Pages** → **Create** → **Worker**.
+   Beri nama, misalnya `socialufo-xau-outlook-bot`, lalu **Deploy**
+   (template bawaan tidak masalah, nanti ditimpa).
+3. Buka Worker itu → **Edit code**. Hapus semua isi editor, paste seluruh
+   isi file `worker.js`, lalu **Deploy**.
+4. Kembali ke halaman Worker → **Settings** → **Variables and Secrets** →
+   **Add** dua secret berikut (pilih tipe **Secret**):
+   - `TELEGRAM_BOT_TOKEN` — token bot dari @BotFather.
+   - `WEBHOOK_SECRET` — teks rahasia bebas buatanmu (acak, panjang).
+     Simpan baik-baik, dipakai di langkah berikutnya.
+   Setelah menambah secret, deploy ulang bila diminta dashboard.
+5. Buka alamat Worker kamu ditambah `/setup`, contoh:
+   `https://socialufo-xau-outlook-bot.<subdomain-kamu>.workers.dev/setup`
+   Masukkan `WEBHOOK_SECRET` yang sama, tap **Aktifkan Webhook**.
+   Kalau muncul "Webhook aktif!", selesai.
+6. Buka bot kamu di Telegram, kirim `/start`, lalu `/outlook`.
+
+> Catatan: webhook dan mode polling (versi Python `bot.py`) tidak bisa jalan
+> bersamaan untuk bot yang sama. Mengaktifkan webhook di sini otomatis
+> mengambil alih dari hosting sebelumnya. Jangan pernah kirim token/secret
+> ke chat; isi hanya di dashboard Cloudflare dan halaman `/setup`.
+
+## Secret opsional
+
+- `TWELVEDATA_API_KEY` — bila diisi, data candle diambil dari Twelve Data
+  XAU/USD. Tanpa ini bot memakai biquote XAUUSD (tanpa API key), dengan
+  Binance PAXGUSDT (proxy emas token, harga bisa beda dari spot) sebagai
+  fallback terakhir. Sumber data selalu disebut di outlook.
+- `XAU_PRICE_OFFSET` — geser semua level harga supaya cocok dengan broker,
+  contoh `1.50` atau `-2.25`.
+- `DATA_PROVIDER` — `auto` (default), `biquote`, `twelvedata`, atau `binance`.
+
+## Batas gratis Cloudflare Workers (jujur-jujuran)
+
+- **100.000 request/hari** — jauh lebih dari cukup untuk bot pribadi.
+- **CPU 10 ms per request** di plan gratis. Waktu menunggu fetch data tidak
+  dihitung sebagai CPU, dan analisis outlook di file ini terukur jauh di
+  bawah 10 ms (lihat timing di `test_worker.mjs`), jadi aman. Bila suatu
+  saat limit terlampaui, request itu gagal (error 1102) tapi tidak ada
+  tagihan — plan gratis tidak pernah menagih.
+- Tidak ada outlook otomatis terjadwal di versi ini (itu fitur mode polling
+  Python). Outlook dibuat saat kamu ketik `/outlook` atau tap tombolnya.
+- Data candle di-cache 45 detik per isolate Worker, jadi outlook beruntun
+  dalam waktu singkat bisa memakai data yang sama persis.
+
+## Alternatif deploy pakai CLI
+
+Kalau punya Node.js: `npx wrangler deploy` dari folder ini (ada
+`wrangler.toml`), lalu `npx wrangler secret put TELEGRAM_BOT_TOKEN` dan
+`npx wrangler secret put WEBHOOK_SECRET`, kemudian buka `/setup` seperti di
+atas.
+
+## Test lokal
+
+```bash
+node test_worker.mjs
+```
+
+Test memakai mock fetch/env (tanpa token asli) dan mencetak timing analisis.

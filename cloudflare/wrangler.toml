@@ -1,0 +1,7 @@
+# Konfigurasi Cloudflare Worker bot XAU Socialufo.
+# Deploy bisa lewat dashboard (paste worker.js) atau CLI: npx wrangler deploy
+# Secrets TIDAK ditulis di sini; isi lewat dashboard Settings > Variables
+# and Secrets, atau: npx wrangler secret put TELEGRAM_BOT_TOKEN
+name = "socialufo-xau-outlook-bot"
+main = "worker.js"
+compatibility_date = "2026-12-15"
