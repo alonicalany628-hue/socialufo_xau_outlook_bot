@@ -1,0 +1,3 @@
+# Bot ini hanya memakai Python standard library.
+# File ini sengaja kosong (tanpa dependency) supaya platform deploy
+# seperti Railway/Render tetap mendeteksi project ini sebagai Python.

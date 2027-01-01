@@ -89,7 +89,11 @@ AUTO_OUTLOOK_HOURS=4             # kirim outlook tiap 4 jam
 
 ## Deploy (Railway / Render / sejenisnya)
 
-- Start command: `python3 bot.py`
+- `requirements.txt` sengaja kosong: bot hanya memakai Python standard
+  library, file itu ada supaya platform mendeteksi project Python.
+- Start command: `python3 bot.py` (sudah ada juga di `Procfile` sebagai
+  proses `worker`). Bila platform tidak membaca Procfile, isi start
+  command itu manual di pengaturan service.
 - Environment variable: `TELEGRAM_BOT_TOKEN` = token dari BotFather
 - Bot memakai long polling, tidak perlu membuka port. Di Render jalankan
   sebagai **Background Worker**, bukan Web Service.
