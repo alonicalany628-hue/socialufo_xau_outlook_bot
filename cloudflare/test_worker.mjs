@@ -16,6 +16,7 @@ const {
   analyze, buildReply, buildTradePlan, findFvgs, formatOutlook, lotSize,
   isAllowedChat, parseBotCommand, _clearCache,
   evaluatePlan, formatAlert, trackablePlans, runAlertCheck, PlanTracker,
+  journalRecord, summarizeJournal, formatJournal,
 } = worker;
 const handler = worker.default;
 
@@ -657,7 +658,16 @@ function mockTrackerEnv(baseEnv = ENV) {
       const v = store.get(key);
       return v === undefined ? undefined : structuredClone(v);
     },
-    async put(key, value) { store.set(key, structuredClone(value)); },
+    async put(key, value) {
+      // Dukung put(key, value) dan put({ key: value, ... }) seperti DO asli.
+      if (key && typeof key === "object") {
+        for (const [k, v] of Object.entries(key)) {
+          store.set(k, structuredClone(v));
+        }
+      } else {
+        store.set(key, structuredClone(value));
+      }
+    },
     async delete(key) { store.delete(key); },
   };
   const tracker = new PlanTracker({ storage }, baseEnv);
@@ -945,6 +955,163 @@ await test("alert: trackablePlans market tutup tidak menyimpan plan", async () =
   assert.equal(trackedClosed.status, "market-closed");
   assert.match(formatOutlook(closed), /Alert belum aktif karena market tutup/);
 });
+
+// --- Jurnal backtest otomatis -------------------------------------------------
+await test("journal: plan selesai TP/SL/batal/kedaluwarsa/diganti tercatat tepat sekali", async () => {
+  installMockFetch();
+  const { env, store, stub } = mockTrackerEnv();
+  const save = (plans, replaceStyles = ["intraday"], nowMs = Date.now()) =>
+    stub.fetch("https://plan-tracker/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chatId: "42", replaceStyles, plans, nowMs }),
+    });
+  const check = (snapshot, nowMs = Date.now()) =>
+    runAlertCheck(env, nowMs, snapshot);
+  const journal = () => store.get("journal") || [];
+
+  // TP final (runner): entry -> gap ke runner, satu record RUNNER +8R.
+  await save([samplePlan()]);
+  installMockFetch();
+  await check(snap(100.2, 100.6, 99.9));
+  assert.equal(journal().length, 0, "belum selesai, belum dijurnal");
+  installMockFetch();
+  await check(snap(108.2, 108.3, 100.5));
+  assert.equal(journal().length, 1);
+  let rec = journal()[0];
+  assert.equal(rec.outcome, "RUNNER");
+  assert.equal(rec.highestTp, "RUNNER");
+  assert.equal(rec.filled, true);
+  assert.equal(rec.realizedRr, 8);
+  assert.equal(rec.style, "intraday");
+  assert.ok(rec.closedAt >= rec.issuedAt && rec.durationMs >= 0);
+  // Cron terulang: tidak ada record dobel, plan sudah terhapus.
+  installMockFetch();
+  await check(snap(108.2, 108.3, 100.5));
+  assert.equal(journal().length, 1);
+
+  // SL sebelum TP1: -1R.
+  await save([samplePlan({ issuedAt: Date.now() + 1 })]);
+  installMockFetch();
+  await check(snap(100.2, 100.6, 99.9));
+  installMockFetch();
+  await check(snap(98.9, 99.4, 98.8));
+  rec = journal().at(-1);
+  assert.equal(rec.outcome, "SL");
+  assert.equal(rec.realizedRr, -1);
+  assert.equal(rec.highestTp, null);
+
+  // SL/BE sesudah TP1: 0R, highestTp TP1.
+  await save([samplePlan({ issuedAt: Date.now() + 2 })]);
+  installMockFetch();
+  await check(snap(100.2, 100.6, 99.9));
+  installMockFetch();
+  await check(snap(102.3, 102.4, 101.5));
+  installMockFetch();
+  await check(snap(98.9, 99.4, 98.8));
+  rec = journal().at(-1);
+  assert.equal(rec.outcome, "SL_BE");
+  assert.equal(rec.realizedRr, 0);
+  assert.equal(rec.highestTp, "TP1");
+
+  // Batal sebelum entry (gap melewati entry+SL): INVALIDATED, tidak terisi.
+  await save([samplePlan({ issuedAt: Date.now() + 3, lastPrice: 102 })]);
+  installMockFetch();
+  await check(snap(98.8, 98.9, 98.7));
+  rec = journal().at(-1);
+  assert.equal(rec.outcome, "INVALIDATED");
+  assert.equal(rec.filled, false);
+  assert.equal(rec.realizedRr, 0);
+  assert.equal(rec.gap, true);
+
+  // Kedaluwarsa sebelum entry: EXPIRED, tidak terisi.
+  const now = Date.now();
+  await save([samplePlan({ issuedAt: now + 4, expiresAt: now + 5 })], ["intraday"], now);
+  installMockFetch();
+  await check(snap(100.8, 101, 100.6), now + 10_000);
+  rec = journal().at(-1);
+  assert.equal(rec.outcome, "EXPIRED");
+  assert.equal(rec.filled, false);
+
+  // Diganti outlook baru sebelum selesai: REPLACED, tepat sekali walau
+  // save yang sama diulang (plan lama sudah tidak ada).
+  await save([samplePlan({ issuedAt: now + 6 })], ["intraday"], now);
+  const before = journal().length;
+  await save([samplePlan({ issuedAt: now + 7, entry: 101, stopLoss: 100 })],
+    ["intraday"], now + 60_000);
+  assert.equal(journal().length, before + 1);
+  rec = journal().at(-1);
+  assert.equal(rec.outcome, "REPLACED");
+  assert.equal(rec.entry, 100);
+  await save([], ["swing"], now + 61_000); // gaya lain: tidak menyentuh intraday
+  assert.equal(journal().length, before + 1);
+  assert.equal(Object.keys(store.get("plans")).length, 1);
+});
+
+await test("journal: ringkasan /journal per gaya + kosong", async () => {
+  // Kosong: pesan ramah masa uji coba.
+  assert.match(formatJournal([]), /Jurnal backtest masih kosong/);
+  assert.match(formatJournal([]), /belum ada plan yang selesai/);
+
+  const mk = (over) => journalRecord(samplePlan({
+    flags: { entry: true, tp1: false, tp2: false, tp3: false, runner: false },
+    ...over.plan,
+  }), over.outcome, Date.now());
+  const records = [
+    // intraday: runner +8R, SL -1R, SL/BE 0R (TP1), batal tidak terisi
+    mk({ outcome: "RUNNER", plan: { flags: { entry: true, tp1: true, tp2: true, tp3: true, runner: true } } }),
+    mk({ outcome: "SL", plan: { issuedAt: 2 } }),
+    mk({ outcome: "SL_BE", plan: { issuedAt: 3, flags: { entry: true, tp1: true, tp2: false, tp3: false, runner: false } } }),
+    mk({ outcome: "INVALIDATED", plan: { issuedAt: 4, flags: { entry: false, tp1: false, tp2: false, tp3: false, runner: false } } }),
+    // scalping: TP2 selesai +4R (entry 100 SL 99 TP2 104)
+    mk({ outcome: "TP2", plan: { issuedAt: 5, style: "scalping", id: "42:scalping", flags: { entry: true, tp1: true, tp2: true, tp3: false, runner: false } } }),
+  ];
+  const { overall, byStyle } = summarizeJournal(records);
+  assert.equal(overall.total, 5);
+  assert.equal(overall.filled, 4);
+  assert.equal(overall.winrate, 0.75); // 3 dari 4 terisi capai TP1+
+  assert.equal(overall.tp1, 3);
+  assert.equal(overall.tp2, 2);
+  assert.equal(overall.tp3, 1);
+  assert.equal(overall.runner, 1);
+  assert.equal(overall.sl, 1);
+  assert.equal(overall.slBe, 1);
+  assert.equal(overall.invalidated, 1);
+  assert.equal(overall.totalR, 11); // 8 -1 +0 +4
+  assert.equal(overall.avgRr, 2.75);
+  assert.equal(overall.best, 8);
+  assert.equal(overall.worst, -1);
+  assert.equal(byStyle.intraday.total, 4);
+  assert.equal(byStyle.intraday.winrate, 2 / 3);
+  assert.equal(byStyle.scalping.avgRr, 4);
+  assert.equal(byStyle.swing.total, 0);
+
+  const text = formatJournal(records);
+  assert.match(text, /Jurnal backtest Social UFO/);
+  assert.match(text, /Semua gaya: 5 plan • terisi 4 • winrate 75%/);
+  assert.match(text, /SCALPING: 1 plan/);
+  assert.match(text, /SWING: belum ada plan selesai/);
+  assert.match(text, /5 hasil terakhir/);
+  assert.match(text, /SL\/BE sesudah TP1 = 0R/);
+
+  // Command /journal end-to-end di grup yang diizinkan + help/menu.
+  installMockFetch();
+  const { env, store } = mockTrackerEnv();
+  store.set("journal", records);
+  const ctx = mockCtx();
+  const res = await handler.fetch(webhookRequest(
+    { message: { chat: { id: 42 }, from: { id: 7, first_name: "Social" }, text: "/journal" } },
+  ), env, ctx);
+  assert.equal(res.status, 200);
+  await ctx.flush();
+  const sends = telegramCalls.filter((c) => c.method === "sendMessage");
+  assert.match(sends.at(-1).payload.text, /Jurnal backtest/);
+  const buttons = sends.at(-1).payload.reply_markup.inline_keyboard.flat();
+  assert.ok(buttons.some((b) => b.callback_data === "journal" && /Jurnal/.test(b.text)));
+  assert.match(buildReply("/help")[0], /\/journal/);
+  assert.equal(parseBotCommand("/journal@BotLain", ENV), null);
+});
+
 
 // --- Timing analisis (jumlah candle realistis) -------------------------------
 {

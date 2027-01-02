@@ -34,6 +34,29 @@ market tutup/weekend (data basi) alert tidak dipicu, dan plan dari outlook
 saat market tutup tidak disimpan — kirim `/outlook` lagi setelah market
 buka dan zona direvalidasi.
 
+## Jurnal backtest otomatis (`/journal`)
+
+Selama masa uji coba, setiap plan yang selesai otomatis tercatat ke jurnal
+backtest di Durable Object yang sama (maks 500 record terakhir, persisten
+melewati redeploy, tepat sekali per plan): selesai di TP final, SL, SL/BE
+sesudah TP1, batal sebelum entry, kedaluwarsa, atau diganti outlook baru
+sebelum selesai. Record-nya berisi gaya, arah, entry/SL/TP1–TP3/runner,
+grade, terisi atau tidak, hasil akhir, target tertinggi yang kena, RR
+terealisasi, durasi, dan tanda gap.
+
+Ketik `/journal` di grup untuk ringkasannya: per gaya (scalping/intraday/
+swing) dan keseluruhan — jumlah plan, yang terisi, winrate (plan terisi
+yang mencapai minimal TP1), hitungan TP1/TP2/TP3/Runner, SL, batal,
+kedaluwarsa, total R, rata-rata RR per plan terisi, terbaik/terburuk, dan
+5 hasil terakhir.
+
+Asumsi RR terealisasi (sederhana dan jujur, bukan hasil eksekusi broker —
+spread/slippage tidak dihitung): selesai di TP = RR target tertinggi yang
+kena; SL sebelum TP1 = -1R; SL/BE sesudah TP1 = 0R; batal/kedaluwarsa
+sebelum entry atau diganti outlook baru = 0R; kedaluwarsa saat posisi
+terbuka = RR target tertinggi yang sudah kena. `/stopalerts` menghentikan
+pemantauan tanpa mencatat plan yang masih berjalan ke jurnal.
+
 Plan disimpan di Durable Object SQLite (`PLAN_TRACKER`) dan cron diatur di
 `wrangler.toml`. Keduanya termasuk **plan gratis Cloudflare, tanpa kartu,
 tanpa setting tambahan** — asal deploy-nya lewat Wrangler atau Workers

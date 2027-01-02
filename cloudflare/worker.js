@@ -24,6 +24,9 @@
 // Object PLAN_TRACKER (SQLite, gratis) dan dicek Cron Trigger tiap menit
 // lewat scheduled(). Binding + cron diatur di wrangler.toml, jadi deploy
 // harus lewat Wrangler/Workers Builds (paste dashboard saja tidak cukup).
+// Plan yang selesai (TP final/SL/batal/kedaluwarsa/diganti outlook baru)
+// dicatat sekali ke jurnal backtest di Durable Object yang sama; ringkasan
+// masa uji coba dilihat lewat /journal.
 // Jangan tulis token/secret langsung di kode ini.
 
 const MIN_RR = 2.0;
@@ -55,7 +58,7 @@ const DEFAULT_BOT_USERNAME = "outlook_bysocialufo_bot";
 const BOT_COMMANDS = new Set([
   "/start", "/menu", "/help", "/ping", "/echo", "/id",
   "/outlook", "/xau", "/gold", "/scalping", "/intraday", "/swing", "/lot",
-  "/alerts", "/stopalerts",
+  "/alerts", "/stopalerts", "/journal",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1578,8 +1581,9 @@ function menuKeyboard() {
       ],
       [
         { text: "🔔 Alert plan", callback_data: "alerts" },
-        { text: "🏓 Ping", callback_data: "ping" },
+        { text: "📓 Jurnal", callback_data: "journal" },
       ],
+      [{ text: "🏓 Ping", callback_data: "ping" }],
     ],
   };
 }
@@ -1599,7 +1603,8 @@ const HELP_TEXT =
   "/lot <balance> <risiko%> <entry> <sl> — hitung lot XAUUSD\n" +
   "Contoh: /lot 1000 1 3577 3572\n" +
   "/alerts — status plan yang sedang dipantau (alert entry/TP/SL otomatis)\n" +
-  "/stopalerts — berhenti memantau semua plan";
+  "/stopalerts — berhenti memantau semua plan\n" +
+  "/journal — ringkasan jurnal backtest masa uji coba (winrate + RR per gaya)";
 
 const ABOUT_TEXT =
   "🛸 Socialufo Bot\n\n" +
@@ -1664,6 +1669,9 @@ export function buildReply(text, firstName = "teman", userId = null, chatId = nu
   }
   if (command === "/stopalerts") {
     return ["Sebentar, aku hentikan pemantauan plan… 🔕", null];
+  }
+  if (command === "/journal") {
+    return ["Sebentar, aku buka jurnal backtest… 📓", null];
   }
   if (command === "/lot") {
     const parts = argument.replace(/,/g, ".").split(/\s+/).filter(Boolean);
@@ -1820,6 +1828,7 @@ export function trackablePlans(result, chatId, styleFilter = null, nowMs = Date.
       flags: { entry: false, tp1: false, tp2: false, tp3: false, runner: false },
       lastPrice: result.price,
       lastCheckAt: nowMs,
+      gap: false, // ada kejadian gap selama plan dipantau (untuk jurnal)
     });
   }
   return { plans, replaceStyles, status: plans.length ? "active" : "none" };
@@ -2073,6 +2082,199 @@ export function formatAlert(event) {
   return lines.join("\n") + disclaimer;
 }
 
+
+// ---------------------------------------------------------------------------
+// Jurnal backtest otomatis (masa uji coba)
+// Plan yang selesai dicatat sekali ke key "journal" di Durable Object yang
+// sama (maks JOURNAL_CAP record terakhir). Penulisan jurnal terjadi dalam
+// operasi Durable Object yang sama dengan penghapusan plan, dan tiap record
+// punya id unik (plan + issuedAt) supaya cron/save yang terulang tidak
+// menggandakan catatan.
+//
+// Asumsi RR terealisasi (sederhana & jujur, bukan eksekusi broker):
+// - Selesai di TP final: RR target tertinggi yang kena.
+// - SL sebelum TP1: -1R. SL/BE sesudah TP1: 0R (parsial TP1 dianggap
+//   menutup risiko sisa posisi; tidak dihitung sebagai profit tambahan).
+// - Batal sebelum entry / kedaluwarsa sebelum entry / diganti outlook baru:
+//   0R (tidak ada posisi, atau hasil belum tuntas saat diganti).
+// - Kedaluwarsa saat posisi terbuka: RR target tertinggi yang sudah kena
+//   (0R bila belum ada TP), karena pemantauan berhenti di titik itu.
+// ---------------------------------------------------------------------------
+
+const JOURNAL_CAP = 500;
+
+function highestTpKey(plan) {
+  for (const key of ["runner", "tp3", "tp2", "tp1"]) {
+    if (plan.flags && plan.flags[key]) return key;
+  }
+  return null;
+}
+
+function rrOfLevel(plan, price) {
+  const risk = Math.abs(plan.entry - plan.stopLoss);
+  if (!risk || price === null || price === undefined) return null;
+  return Math.abs(price - plan.entry) / risk;
+}
+
+// Bangun record jurnal dari plan yang selesai. outcome salah satu:
+// TP1/TP2/TP3/RUNNER/SL/SL_BE/INVALIDATED/EXPIRED/REPLACED.
+export function journalRecord(plan, outcome, closedAt = Date.now()) {
+  const highest = highestTpKey(plan);
+  const filled = Boolean(plan.flags && plan.flags.entry);
+  let realizedRr = 0;
+  if (["TP1", "TP2", "TP3", "RUNNER"].includes(outcome)) {
+    realizedRr = rrOfLevel(plan, plan[outcome.toLowerCase()]) ?? 0;
+  } else if (outcome === "SL") {
+    realizedRr = -1;
+  } else if (outcome === "EXPIRED" && filled && highest) {
+    realizedRr = rrOfLevel(plan, plan[highest]) ?? 0;
+  }
+  // SL_BE / INVALIDATED / EXPIRED belum terisi / REPLACED: 0R (lihat asumsi).
+  return {
+    id: `${plan.id}:${plan.issuedAt}`,
+    chatId: String(plan.chatId),
+    issuedAt: plan.issuedAt,
+    closedAt,
+    style: plan.style,
+    direction: plan.direction,
+    entry: plan.entry,
+    stopLoss: plan.stopLoss,
+    tp1: plan.tp1 ?? null,
+    tp2: plan.tp2 ?? null,
+    tp3: plan.tp3 ?? null,
+    runner: plan.runner ?? null,
+    grade: plan.grade ?? null,
+    counterTrend: Boolean(plan.counterTrend),
+    filled,
+    outcome,
+    highestTp: highest ? highest.toUpperCase() : null,
+    realizedRr: Math.round(realizedRr * 100) / 100,
+    durationMs: Math.max(0, closedAt - plan.issuedAt),
+    gap: Boolean(plan.gap),
+  };
+}
+
+// Tentukan outcome jurnal dari event penutup evaluatePlan.
+function outcomeFromEvents(plan, events) {
+  for (const event of events) {
+    if (event.type === "tp" && event.final) {
+      const highest = highestTpKey(plan);
+      return highest ? highest.toUpperCase() : "TP1";
+    }
+    if (event.type === "sl") return "SL";
+    if (event.type === "sl-after-tp1") return "SL_BE";
+    if (event.type === "invalidated") return "INVALIDATED";
+    if (event.type === "expired" || event.type === "expired-open") {
+      return "EXPIRED";
+    }
+  }
+  return null;
+}
+
+function appendJournal(journal, record) {
+  if (journal.some((r) => r.id === record.id)) return journal; // tepat sekali
+  return [...journal, record].slice(-JOURNAL_CAP);
+}
+
+export function summarizeJournal(records) {
+  const summarize = (list) => {
+    const filledList = list.filter((r) => r.filled);
+    const wins = filledList.filter((r) => r.highestTp);
+    const reached = (key) => list.filter((r) => {
+      const order = ["TP1", "TP2", "TP3", "RUNNER"];
+      return r.highestTp && order.indexOf(r.highestTp) >= order.indexOf(key);
+    }).length;
+    const totalR = filledList.reduce((sum, r) => sum + r.realizedRr, 0);
+    const rrList = filledList.map((r) => r.realizedRr);
+    return {
+      total: list.length,
+      filled: filledList.length,
+      winrate: filledList.length ? wins.length / filledList.length : null,
+      tp1: reached("TP1"),
+      tp2: reached("TP2"),
+      tp3: reached("TP3"),
+      runner: reached("RUNNER"),
+      sl: list.filter((r) => r.outcome === "SL").length,
+      slBe: list.filter((r) => r.outcome === "SL_BE").length,
+      invalidated: list.filter((r) => r.outcome === "INVALIDATED").length,
+      expired: list.filter((r) => r.outcome === "EXPIRED").length,
+      replaced: list.filter((r) => r.outcome === "REPLACED").length,
+      totalR: Math.round(totalR * 100) / 100,
+      avgRr: filledList.length
+        ? Math.round((totalR / filledList.length) * 100) / 100
+        : null,
+      best: rrList.length ? Math.max(...rrList) : null,
+      worst: rrList.length ? Math.min(...rrList) : null,
+    };
+  };
+  const byStyle = {};
+  for (const styleKey of Object.keys(STYLES)) {
+    byStyle[styleKey] = summarize(records.filter((r) => r.style === styleKey));
+  }
+  return { overall: summarize(records), byStyle };
+}
+
+function fmtR(value) {
+  if (value === null || value === undefined) return "-";
+  return `${value > 0 ? "+" : ""}${value.toFixed(2)}R`;
+}
+
+function journalStatsLine(label, stats) {
+  if (!stats.total) return `${label}: belum ada plan selesai`;
+  const winrate = stats.winrate === null
+    ? "-"
+    : `${Math.round(stats.winrate * 100)}%`;
+  return (
+    `${label}: ${stats.total} plan • terisi ${stats.filled} • ` +
+    `winrate ${winrate} (TP1+ dari yang terisi)\n` +
+    `  TP1 ${stats.tp1} • TP2 ${stats.tp2} • TP3 ${stats.tp3}` +
+    (stats.runner ? ` • Runner ${stats.runner}` : "") +
+    ` • SL ${stats.sl}` +
+    (stats.slBe ? ` • SL/BE ${stats.slBe}` : "") +
+    ` • batal ${stats.invalidated} • kedaluwarsa ${stats.expired}` +
+    (stats.replaced ? ` • diganti ${stats.replaced}` : "") + "\n" +
+    `  Total ${fmtR(stats.totalR)} • rata-rata ${fmtR(stats.avgRr)}/plan terisi` +
+    ` • terbaik ${fmtR(stats.best)} • terburuk ${fmtR(stats.worst)}`
+  );
+}
+
+export function formatJournal(records) {
+  if (!records.length) {
+    return "📓 Jurnal backtest masih kosong.\n" +
+      "Masa uji coba belum ada plan yang selesai. Plan valid dari " +
+      "/outlook saat market buka akan dipantau, dan hasilnya (TP/SL/" +
+      "batal/kedaluwarsa) otomatis tercatat di sini.";
+  }
+  const { overall, byStyle } = summarizeJournal(records);
+  const lines = [
+    "📓 Jurnal backtest Social UFO (masa uji coba)",
+    journalStatsLine("🌐 Semua gaya", overall),
+  ];
+  for (const styleKey of Object.keys(STYLES)) {
+    const cfg = STYLES[styleKey];
+    lines.push(journalStatsLine(`${cfg.icon} ${cfg.label}`, byStyle[styleKey]));
+  }
+  lines.push("", "5 hasil terakhir:");
+  for (const r of records.slice(-5).reverse()) {
+    const cfg = STYLES[r.style] || { label: String(r.style).toUpperCase(), icon: "•" };
+    lines.push(
+      `• ${fmtWita(r.closedAt, true)} WITA ${cfg.icon} ${cfg.label} ` +
+        `${r.direction} entry ${fmt(r.entry)} → ${r.outcome}` +
+        (r.filled ? ` (${fmtR(r.realizedRr)})` : " (tidak terisi)") +
+        (r.gap ? " • gap" : ""),
+    );
+  }
+  lines.push(
+    "",
+    "Catatan hitungan: winrate = plan terisi yang mencapai minimal TP1. " +
+      "RR terealisasi sederhana: selesai di TP = RR target tertinggi, " +
+      "SL sebelum TP1 = -1R, SL/BE sesudah TP1 = 0R, batal/kedaluwarsa " +
+      "sebelum entry/diganti outlook baru = 0R. Ini catatan level teknikal, " +
+      "bukan hasil eksekusi broker (spread/slippage tidak dihitung).",
+  );
+  return lines.join("\n");
+}
+
 // Durable Object penyimpan plan. Satu instance global; storage SQLite
 // (state.storage) persisten melewati redeploy, jadi alert tidak berulang.
 export class PlanTracker {
@@ -2081,29 +2283,58 @@ export class PlanTracker {
     this.env = env;
   }
 
-  async loadPlans() {
-    return (await this.state.storage.get("plans")) || {};
+  async loadState() {
+    const [plans, journal] = await Promise.all([
+      this.state.storage.get("plans"),
+      this.state.storage.get("journal"),
+    ]);
+    return { plans: plans || {}, journal: journal || [] };
   }
 
-  async savePlans(plans) {
-    await this.state.storage.put("plans", plans);
+  // Plan + jurnal ditulis dalam satu put supaya plan yang selesai tidak
+  // pernah terhapus tanpa tercatat, atau tercatat dua kali.
+  async saveState(plans, journal) {
+    await this.state.storage.put({ plans, journal });
   }
 
   async fetch(request) {
+    // Serialisasi request supaya cron dan outlook bersamaan tidak saling
+    // menimpa state (tepat-sekali untuk alert + jurnal).
+    if (typeof this.state.blockConcurrencyWhile === "function") {
+      return this.state.blockConcurrencyWhile(() => this.handle(request));
+    }
+    return this.handle(request);
+  }
+
+  async handle(request) {
     const url = new URL(request.url);
     const body = request.method === "POST"
       ? await request.json().catch(() => ({}))
       : {};
-    const plans = await this.loadPlans();
+    let { plans, journal } = await this.loadState();
 
     if (url.pathname === "/save") {
       const chatId = String(body.chatId);
+      const nowMs = body.nowMs || Date.now();
       for (const styleKey of body.replaceStyles || []) {
-        delete plans[`${chatId}:${styleKey}`];
+        const old = plans[`${chatId}:${styleKey}`];
+        if (old) {
+          // Plan lama belum selesai tapi diganti outlook baru (atau gaya
+          // itu sekarang NO TRADE): catat ke jurnal sebagai REPLACED.
+          journal = appendJournal(journal, journalRecord(old, "REPLACED", nowMs));
+          delete plans[`${chatId}:${styleKey}`];
+        }
       }
       for (const plan of body.plans || []) plans[plan.id] = plan;
-      await this.savePlans(plans);
+      await this.saveState(plans, journal);
       return jsonResponse(200, { ok: true, saved: (body.plans || []).length });
+    }
+    if (url.pathname === "/journal") {
+      const chatId = url.searchParams.get("chatId");
+      const records = journal.filter(
+        (r) => !chatId || r.chatId === String(chatId),
+      );
+      return jsonResponse(200, { ok: true, records });
     }
     if (url.pathname === "/list") {
       const chatId = url.searchParams.get("chatId");
@@ -2121,7 +2352,7 @@ export class PlanTracker {
           removed++;
         }
       }
-      await this.savePlans(plans);
+      await this.saveState(plans, journal);
       return jsonResponse(200, { ok: true, removed });
     }
     if (url.pathname === "/count") {
@@ -2129,19 +2360,33 @@ export class PlanTracker {
     }
     if (url.pathname === "/check") {
       const alerts = [];
+      const nowMs = body.nowMs || Date.now();
+      let journaled = 0;
       for (const plan of Object.values(plans)) {
         const { plan: updated, events, done } = evaluatePlan(
-          plan, body.snapshot, body.nowMs || Date.now(),
+          plan, body.snapshot, nowMs,
         );
+        updated.gap = Boolean(plan.gap || events.some((e) => e.gap));
         for (const event of events) {
           alerts.push({ chatId: plan.chatId, text: formatAlert(event), event });
         }
-        if (done) delete plans[plan.id];
-        else plans[plan.id] = updated;
+        if (done) {
+          const outcome = outcomeFromEvents(updated, events);
+          if (outcome) {
+            const before = journal.length;
+            journal = appendJournal(
+              journal, journalRecord(updated, outcome, nowMs),
+            );
+            if (journal.length > before) journaled++;
+          }
+          delete plans[plan.id];
+        } else {
+          plans[plan.id] = updated;
+        }
       }
-      await this.savePlans(plans);
+      await this.saveState(plans, journal);
       return jsonResponse(200, {
-        ok: true, alerts, active: Object.keys(plans).length,
+        ok: true, alerts, active: Object.keys(plans).length, journaled,
       });
     }
     return jsonResponse(404, { ok: false, error: "not found" });
@@ -2260,6 +2505,29 @@ async function sendAlertsList(env, chatId) {
   }
 }
 
+async function sendJournal(env, chatId) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!trackerStub(env)) {
+    await sendMessage(
+      token, chatId,
+      "📓 Jurnal backtest belum aktif di hosting ini (penyimpanan plan " +
+        "belum tersedia). Deploy lewat Wrangler/Workers Builds supaya " +
+        "binding PLAN_TRACKER + cron terpasang.",
+      menuKeyboard(),
+    );
+    return;
+  }
+  try {
+    const { records } = await trackerCall(
+      env, `/journal?chatId=${encodeURIComponent(chatId)}`,
+    );
+    await sendMessage(token, chatId, formatJournal(records), menuKeyboard());
+  } catch (err) {
+    console.error("Gagal membaca jurnal backtest", err);
+    await sendMessage(token, chatId, "Maaf, jurnal lagi tidak bisa dibaca. Coba lagi ya.", menuKeyboard());
+  }
+}
+
 async function stopAlerts(env, chatId) {
   const token = env.TELEGRAM_BOT_TOKEN;
   if (!trackerStub(env)) {
@@ -2301,6 +2569,7 @@ async function sendOutlook(env, chatId, styleFilter = null) {
             chatId: String(chatId),
             replaceStyles: tracked.replaceStyles,
             plans: tracked.plans,
+            nowMs: result.now,
           });
         } catch (err) {
           console.error("Gagal menyimpan plan untuk alert", err);
@@ -2336,7 +2605,7 @@ export async function handleUpdate(update, env) {
     // Hanya tombol dari menu bot ini yang diproses; callback lain diam saja.
     const knownCallback =
       data === "outlook" || data === "about" || data === "help" ||
-      data === "ping" || data === "alerts" ||
+      data === "ping" || data === "alerts" || data === "journal" ||
       (style !== null && Boolean(STYLES[style]));
     // Hentikan animasi loading di tombol Telegram.
     try {
@@ -2354,6 +2623,8 @@ export async function handleUpdate(update, env) {
         await sendOutlook(env, chatId, style);
       } else if (data === "alerts") {
         await sendAlertsList(env, chatId);
+      } else if (data === "journal") {
+        await sendJournal(env, chatId);
       } else {
         const built = buildCallbackReply(data);
         if (built) await sendMessage(token, chatId, built[0], built[1]);
@@ -2397,6 +2668,10 @@ export async function handleUpdate(update, env) {
   }
   if (command === "/stopalerts") {
     await stopAlerts(env, chatId);
+    return;
+  }
+  if (command === "/journal") {
+    await sendJournal(env, chatId);
     return;
   }
   const built = buildReply(
