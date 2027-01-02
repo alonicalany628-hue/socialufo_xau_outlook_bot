@@ -15,6 +15,7 @@ const worker = await import(tmpCopy);
 const {
   analyze, buildReply, buildTradePlan, findFvgs, formatOutlook, lotSize,
   isAllowedChat, parseBotCommand, _clearCache,
+  evaluatePlan, formatAlert, trackablePlans, runAlertCheck, PlanTracker,
 } = worker;
 const handler = worker.default;
 
@@ -644,6 +645,305 @@ await test("anti-spam: bot hanya jalan untuk perintahnya sendiri", async () => {
     callback_query: { id: "cbY", data: "style:ngawur", message: { chat: { id: 42 } } },
   });
   assert.deepEqual(calls.map((c) => c.method), ["answerCallbackQuery"]);
+});
+
+// --- Alert otomatis entry/TP/SL ----------------------------------------------
+// Mock Durable Object PLAN_TRACKER: storage Map dengan structuredClone
+// supaya mutasi referensi tidak menyembunyikan bug persistensi.
+function mockTrackerEnv(baseEnv = ENV) {
+  const store = new Map();
+  const storage = {
+    async get(key) {
+      const v = store.get(key);
+      return v === undefined ? undefined : structuredClone(v);
+    },
+    async put(key, value) { store.set(key, structuredClone(value)); },
+    async delete(key) { store.delete(key); },
+  };
+  const tracker = new PlanTracker({ storage }, baseEnv);
+  const stub = { fetch: (url, init) => tracker.fetch(new Request(url, init)) };
+  const env = {
+    ...baseEnv,
+    PLAN_TRACKER: { idFromName: () => "tracker-id", get: () => stub },
+  };
+  return { env, tracker, store, stub };
+}
+
+function samplePlan(overrides = {}) {
+  const now = Date.now();
+  return {
+    id: "42:intraday",
+    chatId: "42",
+    style: "intraday",
+    direction: "BUY",
+    entry: 100,
+    stopLoss: 99,
+    tp1: 102,
+    tp2: 104,
+    tp3: 106,
+    runner: 108,
+    tp1Label: "swing high H1",
+    tp2Label: "EQH H4",
+    tp3Label: "range high H4",
+    runnerLabel: "PDH",
+    zone: "Demand / Bullish OB H1: 99.50 – 101.50",
+    grade: "B",
+    counterTrend: false,
+    issuedAt: now,
+    expiresAt: now + 24 * 3_600_000,
+    state: "pending",
+    flags: { entry: false, tp1: false, tp2: false, tp3: false, runner: false },
+    lastPrice: 101,
+    lastCheckAt: now,
+    ...overrides,
+  };
+}
+const snap = (price, high = price, low = price, stale = false) =>
+  ({ price, high, low, time: Date.now(), stale, source: "tes" });
+
+await test("alert: entry terisi sekali, lalu TP1 -> TP2 berurutan", async () => {
+  let plan = samplePlan();
+  // Harga belum menyentuh limit: tidak ada kejadian.
+  let r = evaluatePlan(plan, snap(100.8, 101.2, 100.5));
+  assert.equal(r.events.length, 0);
+  plan = r.plan;
+  // Limit tersentuh: entry terisi.
+  r = evaluatePlan(plan, snap(100.2, 100.6, 99.9));
+  assert.deepEqual(r.events.map((e) => e.type), ["entry"]);
+  assert.match(formatAlert(r.events[0]), /ENTRY TERISI/);
+  assert.match(formatAlert(r.events[0]), /TP2 104\.00 \(RR 1:4\.00\)/);
+  plan = r.plan;
+  assert.equal(plan.state, "filled");
+  // Cek berulang snapshot sama: tidak ada alert duplikat.
+  r = evaluatePlan(plan, snap(100.2, 100.6, 99.9));
+  assert.equal(r.events.length, 0);
+  plan = r.plan;
+  // TP1 kena.
+  r = evaluatePlan(plan, snap(102.3, 102.4, 101.5));
+  assert.deepEqual(r.events.map((e) => e.type), ["tp"]);
+  assert.equal(r.events[0].hit[0].label, "TP1");
+  assert.match(formatAlert(r.events[0]), /TP1 KENA/);
+  assert.match(formatAlert(r.events[0]), /parsial dan geser SL ke BE/);
+  assert.match(formatAlert(r.events[0]), /Target tersisa: TP2/);
+  plan = r.plan;
+  assert.equal(plan.state, "tp1");
+  // TP2 kena, TP1 tidak diulang.
+  r = evaluatePlan(plan, snap(104.2, 104.3, 103.5));
+  assert.equal(r.events.length, 1);
+  assert.equal(r.events[0].hit[0].label, "TP2");
+  assert.equal(r.plan.state, "tp2");
+});
+
+await test("alert: SL sebelum entry = plan batal, SL sesudah entry = SL kena", async () => {
+  // SELL pending, harga turun menyentuh SL/invalidasi sebelum limit terisi.
+  const sellPlan = samplePlan({
+    direction: "SELL", entry: 110, stopLoss: 111,
+    tp1: 108, tp2: 106, tp3: 104, runner: null, lastPrice: 109,
+  });
+  let r = evaluatePlan(sellPlan, snap(110.8, 111.2, 109.9));
+  // Candle menyentuh entry 110 dan SL 111 -> terisi lalu SL (konservatif).
+  assert.deepEqual(r.events.map((e) => e.type), ["entry", "sl"]);
+  assert.equal(r.done, true);
+  // Batal murni: harga gap melewati entry + SL sekaligus, candle tidak
+  // menyentuh level entry sama sekali -> plan batal sebelum entry.
+  const buyPlan = samplePlan({ lastPrice: 102 });
+  r = evaluatePlan(buyPlan, snap(98.8, 98.9, 98.7));
+  assert.deepEqual(r.events.map((e) => e.type), ["invalidated"]);
+  assert.match(formatAlert(r.events[0]), /PLAN BATAL SEBELUM ENTRY/);
+  assert.equal(r.done, true);
+
+  // SL sesudah entry terisi.
+  let plan = samplePlan();
+  plan = evaluatePlan(plan, snap(100.1, 100.4, 99.9)).plan;
+  r = evaluatePlan(plan, snap(98.9, 99.4, 98.8));
+  assert.deepEqual(r.events.map((e) => e.type), ["sl"]);
+  assert.match(formatAlert(r.events[0]), /SL KENA/);
+  assert.match(formatAlert(r.events[0]), /Jangan revenge/);
+  assert.equal(r.done, true);
+
+  // SL sesudah TP1: label SL/BE.
+  plan = samplePlan();
+  plan = evaluatePlan(plan, snap(100.1, 100.4, 99.9)).plan;
+  plan = evaluatePlan(plan, snap(102.2, 102.3, 101.4)).plan;
+  r = evaluatePlan(plan, snap(98.9, 99.4, 98.8));
+  assert.deepEqual(r.events.map((e) => e.type), ["sl-after-tp1"]);
+  assert.match(formatAlert(r.events[0]), /SL\/BE KENA/);
+});
+
+await test("alert: kedaluwarsa, data basi, dan gap menembus TP", async () => {
+  const now = Date.now();
+  // Pending lewat expiry -> expired, sekali saja (plan selesai).
+  let r = evaluatePlan(
+    samplePlan({ expiresAt: now - 1000 }), snap(100.8, 101, 100.6), now,
+  );
+  assert.deepEqual(r.events.map((e) => e.type), ["expired"]);
+  assert.match(formatAlert(r.events[0]), /PLAN KEDALUWARSA/);
+  assert.equal(r.done, true);
+  // Posisi terbuka lewat expiry -> expired-open.
+  let plan = evaluatePlan(samplePlan(), snap(100.1, 100.4, 99.9), now).plan;
+  r = evaluatePlan({ ...plan, expiresAt: now - 1000 }, snap(101, 101.2, 100.8), now);
+  assert.deepEqual(r.events.map((e) => e.type), ["expired-open"]);
+  // Data basi (weekend): harga menembus TP pun tidak memicu alert.
+  r = evaluatePlan(samplePlan(), snap(120, 121, 119, true), now);
+  assert.equal(r.events.length, 0);
+  assert.equal(r.plan.state, "pending");
+  // Gap menembus TP1+TP2 sekaligus sesudah entry: satu alert gabungan.
+  plan = evaluatePlan(samplePlan(), snap(100.1, 100.4, 99.9), now).plan;
+  r = evaluatePlan(plan, snap(105, 105.2, 104.8), now);
+  assert.equal(r.events.length, 1);
+  assert.deepEqual(r.events[0].hit.map((t) => t.label), ["TP1", "TP2"]);
+  assert.equal(r.events[0].gap, true);
+  assert.match(formatAlert(r.events[0]), /TP1 \+ TP2 KENA/);
+  assert.match(formatAlert(r.events[0]), /gap/);
+  // TP3 + runner berurutan sampai selesai.
+  plan = r.plan;
+  r = evaluatePlan(plan, snap(106.2, 106.3, 105.5), now);
+  assert.equal(r.events[0].hit[0].label, "TP3");
+  assert.equal(r.done, false);
+  r = evaluatePlan(r.plan, snap(108.2, 108.3, 107.5), now);
+  assert.equal(r.events[0].hit[0].label, "Runner");
+  assert.equal(r.events[0].final, true);
+  assert.equal(r.done, true);
+  assert.match(formatAlert(r.events[0]), /🏆 Runner KENA/);
+});
+
+await test("alert: outlook menyimpan plan, outlook baru mengganti, /alerts + /stopalerts", async () => {
+  installMockFetch();
+  _clearCache();
+  const { env, store } = mockTrackerEnv();
+  const nowMs = Date.now();
+  const stepMs = { "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
+  const shapes = { "5m": [0.3, 4], "15m": [0.55, 6], "1h": [1.1, 9], "4h": [1.6, 14], "1d": [2.2, 20] };
+  biquoteBars = (interval, limit) => {
+    const step = stepMs[interval];
+    const [slope, amp] = shapes[interval];
+    return waveSeries(step / 60_000, limit, nowMs - step * limit, slope, amp)
+      .map((c) => ({
+        openTime: c.time, open: c.open, high: c.high, low: c.low, close: c.close, isOpen: false,
+      }));
+  };
+  const sendCmd = async (text) => {
+    installMockFetch();
+    const ctx = mockCtx();
+    const res = await handler.fetch(webhookRequest(
+      { message: { chat: { id: 42 }, from: { id: 7, first_name: "Social" }, text } },
+    ), env, ctx);
+    assert.equal(res.status, 200);
+    await ctx.flush();
+    return telegramCalls.filter((c) => c.method === "sendMessage");
+  };
+
+  let sends = await sendCmd("/outlook");
+  const outlookText = sends.slice(1).map((c) => c.payload.text).join("\n");
+  assert.match(outlookText, /Alert otomatis aktif untuk plan ini/);
+  const saved1 = store.get("plans");
+  const ids1 = Object.keys(saved1);
+  assert.ok(ids1.length >= 1, "plan valid harus tersimpan");
+  for (const plan of Object.values(saved1)) {
+    assert.equal(plan.chatId, "42");
+    assert.equal(plan.state, "pending");
+    assert.ok(plan.expiresAt > plan.issuedAt);
+    const ttlH = (plan.expiresAt - plan.issuedAt) / 3_600_000;
+    assert.equal(ttlH, { scalping: 4, intraday: 24, swing: 168 }[plan.style]);
+  }
+
+  // Outlook kedua mengganti plan gaya yang sama, bukan menumpuk.
+  _clearCache();
+  await sendCmd("/outlook");
+  assert.deepEqual(Object.keys(store.get("plans")).sort(), ids1.sort());
+
+  // /alerts menampilkan plan aktif.
+  sends = await sendCmd("/alerts");
+  assert.match(sends.at(-1).payload.text, /Plan yang sedang dipantau/);
+  assert.match(sends.at(-1).payload.text, /menunggu entry terisi/);
+  assert.match(sends.at(-1).payload.text, /Berlaku sampai/);
+
+  // /stopalerts mengosongkan.
+  sends = await sendCmd("/stopalerts");
+  assert.match(sends.at(-1).payload.text, /Pemantauan dihentikan untuk \d+ plan/);
+  assert.deepEqual(store.get("plans"), {});
+  sends = await sendCmd("/alerts");
+  assert.match(sends.at(-1).payload.text, /Tidak ada plan yang sedang dipantau/);
+
+  // Help menyebut perintah alert.
+  assert.match(buildReply("/help")[0], /\/alerts/);
+  assert.match(buildReply("/help")[0], /\/stopalerts/);
+});
+
+await test("alert: cron cek harga, kirim sekali, data basi diam, tanpa plan cepat keluar", async () => {
+  installMockFetch();
+  const { env, stub } = mockTrackerEnv();
+  // Tanpa plan: scheduled tidak fetch harga (biquoteBars melempar bila dipanggil).
+  biquoteBars = () => { throw new Error("tidak boleh fetch harga"); };
+  let ctx = mockCtx();
+  await handler.scheduled({ scheduledTime: Date.now() }, env, ctx);
+  await ctx.flush();
+  assert.equal(telegramCalls.length, 0);
+
+  // Simpan satu plan BUY intraday langsung ke tracker.
+  const plan = samplePlan();
+  await stub.fetch("https://plan-tracker/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chatId: "42", replaceStyles: ["intraday"], plans: [plan],
+    }),
+  });
+
+  // Data basi: tidak ada alert walau harga menembus TP.
+  installMockFetch();
+  let result = await runAlertCheck(env, Date.now(), snap(120, 121, 119, true));
+  assert.equal(result.stale, true);
+  assert.equal(telegramCalls.length, 0);
+
+  // Entry terisi: satu alert ke grup.
+  installMockFetch();
+  result = await runAlertCheck(env, Date.now(), snap(100.2, 100.6, 99.9));
+  assert.equal(result.alerts, 1);
+  assert.equal(telegramCalls.length, 1);
+  assert.equal(telegramCalls[0].payload.chat_id, "42");
+  assert.match(telegramCalls[0].payload.text, /ENTRY TERISI/);
+
+  // Cron berikutnya snapshot sama: tidak duplikat.
+  installMockFetch();
+  result = await runAlertCheck(env, Date.now(), snap(100.2, 100.6, 99.9));
+  assert.equal(result.alerts, 0);
+  assert.equal(telegramCalls.length, 0);
+
+  // TP1 kena lewat scheduled() dengan snapshot segar dari mock biquote:
+  // quote mid 3577 tidak relevan untuk plan 100, jadi pakai runAlertCheck
+  // injeksi snapshot untuk determinisme.
+  installMockFetch();
+  result = await runAlertCheck(env, Date.now(), snap(102.3, 102.4, 101.5));
+  assert.equal(result.alerts, 1);
+  assert.match(telegramCalls[0].payload.text, /TP1 KENA/);
+  assert.equal(result.active, 1);
+
+  // SL kena: plan selesai dan terhapus dari tracker.
+  installMockFetch();
+  result = await runAlertCheck(env, Date.now(), snap(98.9, 99.4, 98.8));
+  assert.equal(result.alerts, 1);
+  assert.match(telegramCalls[0].payload.text, /SL\/BE KENA/);
+  assert.equal(result.active, 0);
+});
+
+await test("alert: trackablePlans market tutup tidak menyimpan plan", async () => {
+  const candles = syntheticCandles();
+  const now = candles.M15.at(-1).time + 10 * 60_000;
+  const open = analyze(candles, "data tes", {}, now);
+  const trackedOpen = trackablePlans(open, 42, null, now);
+  assert.ok(trackedOpen.plans.length >= 1);
+  assert.equal(trackedOpen.status, "active");
+  assert.deepEqual(trackedOpen.replaceStyles, ["scalping", "intraday", "swing"]);
+  const filtered = trackablePlans(open, 42, "scalping", now);
+  assert.deepEqual(filtered.replaceStyles, ["scalping"]);
+  assert.ok(filtered.plans.every((p) => p.style === "scalping"));
+
+  const closed = analyze(candles, "data tes", { marketState: "closed" }, now);
+  const trackedClosed = trackablePlans(closed, 42, null, now);
+  assert.equal(trackedClosed.plans.length, 0);
+  assert.equal(trackedClosed.status, "market-closed");
+  assert.match(formatOutlook(closed), /Alert belum aktif karena market tutup/);
 });
 
 // --- Timing analisis (jumlah candle realistis) -------------------------------

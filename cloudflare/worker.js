@@ -20,6 +20,10 @@
 //                        bentrok dengan bot lain di grup.
 //
 // Route: GET / (health), POST /webhook, GET+POST /setup.
+// Alert otomatis entry/TP/SL: plan valid dari /outlook disimpan di Durable
+// Object PLAN_TRACKER (SQLite, gratis) dan dicek Cron Trigger tiap menit
+// lewat scheduled(). Binding + cron diatur di wrangler.toml, jadi deploy
+// harus lewat Wrangler/Workers Builds (paste dashboard saja tidak cukup).
 // Jangan tulis token/secret langsung di kode ini.
 
 const MIN_RR = 2.0;
@@ -29,9 +33,18 @@ const TIMEFRAMES = {
 
 // Gaya trading: zona peruntukan area + batas SL (1 poin XAU = 10 pips).
 const STYLES = {
-  scalping: { label: "SCALPING", icon: "⚡", timeframes: ["M5", "M15"], slCap: 3.0 },
-  intraday: { label: "INTRADAY", icon: "🎯", timeframes: ["M15", "H1"], slCap: 4.0 },
-  swing: { label: "SWING", icon: "🌊", timeframes: ["H4", "D1"], slCap: 5.0 },
+  scalping: {
+    label: "SCALPING", icon: "⚡", timeframes: ["M5", "M15"], slCap: 3.0,
+    expiryMs: 4 * 3_600_000, // alert plan scalping berlaku 4 jam
+  },
+  intraday: {
+    label: "INTRADAY", icon: "🎯", timeframes: ["M15", "H1"], slCap: 4.0,
+    expiryMs: 24 * 3_600_000, // 24 jam
+  },
+  swing: {
+    label: "SWING", icon: "🌊", timeframes: ["H4", "D1"], slCap: 5.0,
+    expiryMs: 7 * 24 * 3_600_000, // 7 hari
+  },
 };
 const GROUP_LINK = "https://t.me/soocialufodisc";
 const DEFAULT_ALLOWED_CHAT_IDS = ["-1004472412247"];
@@ -42,6 +55,7 @@ const DEFAULT_BOT_USERNAME = "outlook_bysocialufo_bot";
 const BOT_COMMANDS = new Set([
   "/start", "/menu", "/help", "/ping", "/echo", "/id",
   "/outlook", "/xau", "/gold", "/scalping", "/intraday", "/swing", "/lot",
+  "/alerts", "/stopalerts",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -164,7 +178,9 @@ async function fetchBiquoteQuote() {
   return data && typeof data === "object" ? data : {};
 }
 
-const TWELVE_INTERVAL = { "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day" };
+const TWELVE_INTERVAL = {
+  "1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1day",
+};
 
 async function fetchTwelveData(interval, limit, apiKey) {
   const params = new URLSearchParams({
@@ -260,6 +276,100 @@ export async function fetchAll(env) {
     }
   }
   throw new Error("Semua sumber data gagal. " + errors.join(" | "));
+}
+
+// Harga terakhir untuk cek alert: { price, high, low, time, stale, source }.
+// high/low mencakup candle terakhir (termasuk yang masih berjalan) supaya
+// level yang tersentuh di antara dua cek cron tetap terdeteksi. Data basi
+// (market tutup/weekend) ditandai stale dan tidak dipakai memicu alert.
+let latestPriceCache = null; // { key, at, result } — cache 20 detik.
+
+export async function fetchLatestPrice(env, nowMs = Date.now()) {
+  const provider = String(env.DATA_PROVIDER || "auto").trim().toLowerCase();
+  const apiKey = String(env.TWELVEDATA_API_KEY || "").trim();
+  const offset = Number(env.XAU_PRICE_OFFSET || 0) || 0;
+  const cacheKey = `${provider}|${offset}|${apiKey ? "td" : ""}`;
+  if (latestPriceCache && latestPriceCache.key === cacheKey &&
+      nowMs - latestPriceCache.at < 20_000) {
+    return latestPriceCache.result;
+  }
+
+  const finish = (snap) => {
+    const result = {
+      ...snap,
+      price: snap.price + offset,
+      high: snap.high + offset,
+      low: snap.low + offset,
+    };
+    latestPriceCache = { key: cacheKey, at: nowMs, result };
+    return result;
+  };
+  const fromCandles = (candles, source, staleAfterMs, marketClosed = false) => {
+    if (!candles.length) throw new Error("candle kosong");
+    const last = candles.at(-1);
+    const recent = candles.filter((c) => c.time >= nowMs - 15 * 60_000);
+    const pool = recent.length ? recent : [last];
+    return finish({
+      price: last.close,
+      high: Math.max(...pool.map((c) => c.high)),
+      low: Math.min(...pool.map((c) => c.low)),
+      time: last.time,
+      stale: marketClosed || nowMs - last.time > staleAfterMs,
+      source,
+    });
+  };
+
+  const errors = [];
+  if (provider === "twelvedata" || (provider === "auto" && apiKey)) {
+    try {
+      const candles = await fetchTwelveData("1m", 3, apiKey);
+      return fromCandles(candles, "Twelve Data XAU/USD", 10 * 60_000);
+    } catch (err) {
+      errors.push(`Twelve Data: ${err.message || err}`);
+    }
+  }
+  if (provider === "auto" || provider === "biquote") {
+    try {
+      const data = await getJson("https://biquote.io/api/XAUUSD/ohlc?interval=5m&limit=3");
+      const bars = data && Array.isArray(data.bars) ? data.bars : [];
+      // Di sini candle yang masih berjalan (isOpen) justru dibutuhkan.
+      const candles = bars
+        .map((b) => toCandle(parseTime(b.openTime), b.open, b.high, b.low, b.close))
+        .sort((a, b) => a.time - b.time);
+      let quote = {};
+      try {
+        quote = await fetchBiquoteQuote();
+      } catch {
+        quote = {};
+      }
+      const snap = fromCandles(
+        candles, "biquote XAUUSD", 20 * 60_000,
+        String(quote.marketState || "").toLowerCase() === "closed",
+      );
+      if (Number(quote.mid)) {
+        snap.price = Number(quote.mid) + offset;
+        snap.high = Math.max(snap.high, snap.price);
+        snap.low = Math.min(snap.low, snap.price);
+      }
+      return snap;
+    } catch (err) {
+      errors.push(`biquote: ${err.message || err}`);
+    }
+  }
+  if (provider === "auto" || provider === "binance") {
+    try {
+      const params = new URLSearchParams({ symbol: "PAXGUSDT", interval: "1m", limit: "3" });
+      const rows = await getJson(`https://api.binance.com/api/v3/klines?${params}`);
+      // Candle terakhir masih berjalan; untuk alert itu yang dibutuhkan.
+      const candles = rows
+        .map((r) => toCandle(parseTime(r[0]), r[1], r[2], r[3], r[4]))
+        .sort((a, b) => a.time - b.time);
+      return fromCandles(candles, "Binance PAXGUSDT (proxy emas)", 10 * 60_000);
+    } catch (err) {
+      errors.push(`Binance: ${err.message || err}`);
+    }
+  }
+  throw new Error("Harga terakhir gagal diambil. " + errors.join(" | "));
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,7 +1314,7 @@ function stylePlanLines(result, styleKey) {
   return lines;
 }
 
-export function formatOutlook(result, styleFilter = null) {
+export function formatOutlook(result, styleFilter = null, opts = {}) {
   const lines = [];
   lines.push(
     "🛸 OUTLOOK XAUUSD — SMC + SnD + ICT" +
@@ -1404,7 +1514,39 @@ export function formatOutlook(result, styleFilter = null) {
     for (const note of result.expertNotes) lines.push(`• ${note}`);
   }
 
+  // Footer alert otomatis entry/TP/SL.
+  const validStyles = Object.keys(STYLES).filter((key) => {
+    if (styleFilter && key !== styleFilter) return false;
+    const p = result.stylePlans && result.stylePlans[key];
+    return p && p.status !== "NO TRADE";
+  });
+  const alertStatus = opts.alertStatus ||
+    (validStyles.length
+      ? (result.marketClosed ? "market-closed" : "active")
+      : "none");
   lines.push("");
+  if (alertStatus === "active" && validStyles.length) {
+    lines.push(
+      "🔔 Alert otomatis aktif untuk plan ini (" +
+        validStyles.map((k) => STYLES[k].label).join(", ") +
+        "): bot akan kabari di grup saat entry terisi, TP/SL kena, " +
+        "plan batal, atau kedaluwarsa. /alerts untuk status, " +
+        "/stopalerts untuk berhenti memantau.",
+    );
+  } else if (alertStatus === "market-closed" && validStyles.length) {
+    lines.push(
+      "🔔 Alert belum aktif karena market tutup. Kirim /outlook lagi " +
+        "setelah market buka dan zona direvalidasi untuk mengaktifkan " +
+        "alert plan terbaru.",
+    );
+  } else if (alertStatus === "unavailable" && validStyles.length) {
+    lines.push(
+      "🔔 Alert otomatis belum bisa diaktifkan (penyimpanan plan belum " +
+        "tersedia di hosting). Pantau level entry/TP/SL secara manual ya.",
+    );
+  } else {
+    lines.push("🔔 Tidak ada plan valid untuk dipantau alert saat ini.");
+  }
   lines.push(
     "⚠️ Outlook teknikal, bukan sinyal pasti. Cek spread/news, " +
       "pakai lot sesuai risiko (ketik /lot), dan jangan entry tanpa konfirmasi.",
@@ -1434,7 +1576,10 @@ function menuKeyboard() {
         { text: "ℹ️ Tentang", callback_data: "about" },
         { text: "❓ Bantuan", callback_data: "help" },
       ],
-      [{ text: "🏓 Ping", callback_data: "ping" }],
+      [
+        { text: "🔔 Alert plan", callback_data: "alerts" },
+        { text: "🏓 Ping", callback_data: "ping" },
+      ],
     ],
   };
 }
@@ -1452,7 +1597,9 @@ const HELP_TEXT =
   "/intraday — outlook gaya intraday (SL maks 40 pips)\n" +
   "/swing — outlook gaya swing (SL maks 50 pips)\n" +
   "/lot <balance> <risiko%> <entry> <sl> — hitung lot XAUUSD\n" +
-  "Contoh: /lot 1000 1 3577 3572";
+  "Contoh: /lot 1000 1 3577 3572\n" +
+  "/alerts — status plan yang sedang dipantau (alert entry/TP/SL otomatis)\n" +
+  "/stopalerts — berhenti memantau semua plan";
 
 const ABOUT_TEXT =
   "🛸 Socialufo Bot\n\n" +
@@ -1511,6 +1658,12 @@ export function buildReply(text, firstName = "teman", userId = null, chatId = nu
     command === "/scalping" || command === "/intraday" || command === "/swing"
   ) {
     return ["Sebentar, aku ambil data XAUUSD dan analisis dulu… 📈", null];
+  }
+  if (command === "/alerts") {
+    return ["Sebentar, aku cek plan yang sedang dipantau… 🔔", null];
+  }
+  if (command === "/stopalerts") {
+    return ["Sebentar, aku hentikan pemantauan plan… 🔕", null];
   }
   if (command === "/lot") {
     const parts = argument.replace(/,/g, ".").split(/\s+/).filter(Boolean);
@@ -1624,11 +1777,542 @@ const GROUP_ONLY_TEXT =
   "Outlook XAUUSD-nya hanya dibagikan di sana. Gabung di sini: " +
   GROUP_LINK;
 
+// ---------------------------------------------------------------------------
+// Alert otomatis entry/TP/SL
+// Plan valid dari outlook disimpan di Durable Object PLAN_TRACKER (SQLite).
+// Cron Trigger tiap menit memanggil runAlertCheck(): ambil harga terakhir,
+// evaluasi tiap plan (state machine murni di evaluatePlan), kirim alert
+// sekali per kejadian ke grup. Outlook baru mengganti plan gaya yang sama.
+// ---------------------------------------------------------------------------
+
+// Ubah hasil analyze() jadi record plan yang bisa dipantau.
+export function trackablePlans(result, chatId, styleFilter = null, nowMs = Date.now()) {
+  const replaceStyles = styleFilter ? [styleFilter] : Object.keys(STYLES);
+  const plans = [];
+  // Market tutup: plan hanya persiapan; alert baru aktif dari outlook
+  // setelah market buka + revalidasi (hindari gap open memicu alert palsu).
+  if (result.marketClosed) return { plans, replaceStyles, status: "market-closed" };
+  for (const styleKey of replaceStyles) {
+    const plan = result.stylePlans && result.stylePlans[styleKey];
+    if (!plan || plan.status === "NO TRADE") continue;
+    const limit = plan.limitOption;
+    plans.push({
+      id: `${chatId}:${styleKey}`,
+      chatId: String(chatId),
+      style: styleKey,
+      direction: plan.direction,
+      entry: limit.entry,
+      stopLoss: plan.stopLoss,
+      tp1: limit.tp1,
+      tp2: limit.tp2,
+      tp3: limit.tp3,
+      runner: limit.tpRunner,
+      tp1Label: limit.tp1Label,
+      tp2Label: limit.tp2Label,
+      tp3Label: limit.tp3Label,
+      runnerLabel: limit.tpRunnerLabel,
+      zone: zoneText(plan.entryZone),
+      grade: planGrade(plan),
+      counterTrend: Boolean(plan.counterTrend),
+      issuedAt: nowMs,
+      expiresAt: nowMs + STYLES[styleKey].expiryMs,
+      state: "pending", // pending -> filled -> tp1 -> tp2 -> tp3 -> done
+      flags: { entry: false, tp1: false, tp2: false, tp3: false, runner: false },
+      lastPrice: result.price,
+      lastCheckAt: nowMs,
+    });
+  }
+  return { plans, replaceStyles, status: plans.length ? "active" : "none" };
+}
+
+// Target TP terurut dari entry, target berimpit (TP1=TP2, TP3=runner)
+// digabung jadi satu kejadian berlabel tertinggi.
+function planTargets(plan) {
+  const buy = plan.direction === "BUY";
+  const risk = Math.abs(plan.entry - plan.stopLoss);
+  const raw = [
+    { key: "tp1", label: "TP1", price: plan.tp1, structLabel: plan.tp1Label },
+    { key: "tp2", label: "TP2", price: plan.tp2, structLabel: plan.tp2Label },
+    { key: "tp3", label: "TP3", price: plan.tp3, structLabel: plan.tp3Label },
+    { key: "runner", label: "Runner", price: plan.runner, structLabel: plan.runnerLabel },
+  ].filter((t) => t.price !== null && t.price !== undefined &&
+    (buy ? t.price > plan.entry : t.price < plan.entry));
+  const byPrice = new Map();
+  for (const t of raw) {
+    const key = Math.round(t.price * 100) / 100;
+    const prev = byPrice.get(key);
+    // Label tertinggi menang; semua key di harga itu tetap ditandai kena.
+    byPrice.set(key, {
+      price: t.price,
+      label: prev ? `${prev.label}/${t.label}` : t.label,
+      structLabel: t.structLabel || (prev && prev.structLabel) || null,
+      keys: prev ? [...prev.keys, t.key] : [t.key],
+      rr: risk > 0 ? Math.abs(t.price - plan.entry) / risk : null,
+    });
+  }
+  return [...byPrice.values()].sort((a, b) =>
+    buy ? a.price - b.price : b.price - a.price);
+}
+
+function crossedGap(plan, snapshot, level) {
+  // Harga melompat melewati level tanpa candle menyentuhnya.
+  const last = plan.lastPrice;
+  if (last === null || last === undefined) return false;
+  const between = (last < level && snapshot.price > level) ||
+    (last > level && snapshot.price < level);
+  return between && (level < snapshot.low || level > snapshot.high);
+}
+
+// State machine murni: (plan, snapshot harga, waktu) -> { plan, events, done }.
+// snapshot: { price, high, low, stale }. Data basi tidak memicu apa pun.
+export function evaluatePlan(plan, snapshot, nowMs = Date.now()) {
+  const next = {
+    ...plan,
+    flags: { ...plan.flags },
+  };
+  const events = [];
+  if (!snapshot || snapshot.stale || !Number.isFinite(snapshot.price)) {
+    return { plan: next, events, done: false };
+  }
+  const buy = plan.direction === "BUY";
+  const lo = Math.min(snapshot.low ?? snapshot.price, snapshot.price);
+  const hi = Math.max(snapshot.high ?? snapshot.price, snapshot.price);
+  const targets = planTargets(plan);
+  const remainingAfter = (hitPrice) =>
+    targets.filter((t) => !t.keys.every((k) => next.flags[k]) && t.price !== hitPrice);
+  const mkEvent = (type, level, extra = {}) => ({
+    type,
+    style: plan.style,
+    direction: plan.direction,
+    entry: plan.entry,
+    stopLoss: plan.stopLoss,
+    zone: plan.zone,
+    grade: plan.grade,
+    level,
+    price: snapshot.price,
+    gap: level !== null && level !== undefined
+      ? crossedGap(plan, snapshot, level)
+      : false,
+    ...extra,
+  });
+
+  const entryTouched = buy ? lo <= plan.entry : hi >= plan.entry;
+  const slTouched = buy ? lo <= plan.stopLoss : hi >= plan.stopLoss;
+  let justFilled = false;
+
+  if (next.state === "pending") {
+    const entryInRange = lo <= plan.entry && plan.entry <= hi;
+    if (slTouched && !entryInRange) {
+      // Harga gap melewati entry + SL sekaligus (candle tidak menyentuh
+      // level entry): plan batal sebelum entry, jangan dikejar di harga
+      // yang sudah di luar SL. Bila candle menyentuh entry dan SL,
+      // diasumsikan terisi lalu SL kena (konservatif, di bawah).
+      events.push(mkEvent("invalidated", plan.stopLoss));
+      next.state = "done";
+      next.lastPrice = snapshot.price;
+      next.lastCheckAt = nowMs;
+      return { plan: next, events, done: true };
+    }
+    if (entryTouched) {
+      next.flags.entry = true;
+      next.state = "filled";
+      justFilled = true;
+      events.push(mkEvent("entry", plan.entry, {
+        targets: targets.map((t) => ({ label: t.label, price: t.price, rr: t.rr })),
+      }));
+    }
+  }
+
+  if (next.state !== "pending" && next.state !== "done") {
+    const hitTargets = targets.filter((t) =>
+      !t.keys.every((k) => next.flags[k]) &&
+      (buy ? hi >= t.price : lo <= t.price));
+    if (slTouched && (justFilled || hitTargets.length)) {
+      // Entry/TP dan SL tersentuh dalam candle yang sama: urutannya tidak
+      // diketahui, ambil asumsi konservatif SL yang kena.
+      events.push(mkEvent(next.flags.tp1 ? "sl-after-tp1" : "sl", plan.stopLoss, {
+        sameCandle: true,
+      }));
+      next.state = "done";
+    } else if (slTouched) {
+      events.push(mkEvent(next.flags.tp1 ? "sl-after-tp1" : "sl", plan.stopLoss));
+      next.state = "done";
+    } else if (hitTargets.length) {
+      for (const t of hitTargets) {
+        for (const k of t.keys) next.flags[k] = true;
+      }
+      const highest = hitTargets.at(-1);
+      const isFinal = highest === targets.at(-1);
+      next.state = isFinal ? "done" : highest.keys.at(-1);
+      events.push(mkEvent("tp", highest.price, {
+        hit: hitTargets.map((t) => ({
+          label: t.label, price: t.price, rr: t.rr, structLabel: t.structLabel,
+        })),
+        remaining: remainingAfter(highest.price).map((t) => ({
+          label: t.label, price: t.price, rr: t.rr,
+        })),
+        final: isFinal,
+      }));
+    }
+  }
+
+  if (next.state !== "done" && nowMs > plan.expiresAt) {
+    events.push(mkEvent(
+      next.state === "pending" ? "expired" : "expired-open", null,
+      { expiresAt: plan.expiresAt },
+    ));
+    next.state = "done";
+  }
+
+  next.lastPrice = snapshot.price;
+  next.lastCheckAt = nowMs;
+  return { plan: next, events, done: next.state === "done" };
+}
+
+export function formatAlert(event) {
+  const cfg = STYLES[event.style] || { label: String(event.style || "").toUpperCase(), icon: "🔔" };
+  const dirIcon = event.direction === "BUY" ? "🟢" : "🔴";
+  const head = `${cfg.icon} ${cfg.label} ${dirIcon} ${event.direction}` +
+    (event.grade ? ` (Grade ${event.grade})` : "");
+  const lines = [];
+  const gapNote = event.gap
+    ? "\n• Harga melompat (gap) melewati level ini — harga eksekusi nyata " +
+      "di broker bisa berbeda dari level plan."
+    : "";
+  const disclaimer = "\n⚠️ Alert teknikal, bukan sinyal pasti. Cek spread/news sebelum eksekusi.";
+
+  if (event.type === "entry") {
+    lines.push(`✅ ENTRY TERISI — ${head}`);
+    lines.push(
+      `• Limit ${fmt(event.entry)} tersentuh, harga sekarang ${fmt(event.price)}.` +
+        gapNote,
+    );
+    if (event.zone) lines.push(`• Zona: ${event.zone}`);
+    lines.push(`• SL ${fmt(event.stopLoss)}`);
+    for (const t of event.targets || []) {
+      lines.push(`• ${t.label} ${fmt(t.price)} (RR 1:${t.rr.toFixed(2)})`);
+    }
+    lines.push(
+      "• Saran: biarkan plan berjalan sesuai level. Jangan tambah posisi " +
+        "tanpa konfirmasi baru, dan pastikan SL sudah terpasang.",
+    );
+  } else if (event.type === "tp") {
+    const labels = event.hit.map((t) => t.label).join(" + ");
+    const icon = event.final ? "🏆" : "🎯";
+    lines.push(`${icon} ${labels} KENA — ${head}`);
+    for (const t of event.hit) {
+      lines.push(
+        `• ${t.label} ${fmt(t.price)}${t.structLabel ? ` (${t.structLabel})` : ""} ` +
+          `— RR terealisasi 1:${t.rr.toFixed(2)}`,
+      );
+    }
+    lines.push(`• Entry ${fmt(event.entry)} • harga sekarang ${fmt(event.price)}.` + gapNote);
+    if (event.remaining && event.remaining.length) {
+      lines.push(
+        "• Target tersisa: " +
+          event.remaining.map((t) => `${t.label} ${fmt(t.price)}`).join(", "),
+      );
+      lines.push(
+        event.hit.some((t) => t.label.includes("TP1"))
+          ? "• Saran: pertimbangkan ambil parsial dan geser SL ke BE (entry), " +
+              "sisakan posisi untuk target berikutnya."
+          : "• Saran: amankan sebagian profit; sisanya biarkan menuju target " +
+              "berikutnya dengan SL yang sudah diamankan.",
+      );
+    } else {
+      lines.push("• Semua target plan tercapai. Plan selesai — jangan kejar harga sesudahnya.");
+    }
+  } else if (event.type === "sl" || event.type === "sl-after-tp1") {
+    lines.push(
+      event.type === "sl-after-tp1"
+        ? `🛑 SL/BE KENA — ${head}`
+        : `🛑 SL KENA — ${head}`,
+    );
+    lines.push(
+      `• Entry ${fmt(event.entry)} • SL ${fmt(event.stopLoss)} • ` +
+        `harga sekarang ${fmt(event.price)}.` + gapNote,
+    );
+    if (event.sameCandle) {
+      lines.push(
+        "• Entry/TP dan SL tersentuh dalam candle yang sama; bot mengambil " +
+          "asumsi konservatif SL yang kena.",
+      );
+    }
+    lines.push(
+      event.type === "sl-after-tp1"
+        ? "• TP1 sudah diamankan sebelumnya, sisa posisi selesai di SL/BE. " +
+            "Plan ditutup, evaluasi lagi dari outlook berikutnya."
+        : "• Plan selesai. Jangan revenge trade — tunggu outlook/zona baru " +
+            "yang valid.",
+    );
+  } else if (event.type === "invalidated") {
+    lines.push(`❌ PLAN BATAL SEBELUM ENTRY — ${head}`);
+    lines.push(
+      `• Harga menyentuh invalidasi ${fmt(event.stopLoss)} sebelum limit ` +
+        `${fmt(event.entry)} terisi. Harga sekarang ${fmt(event.price)}.` + gapNote,
+    );
+    lines.push(
+      "• Zona dianggap gagal. Jangan kejar harga; tunggu struktur dan " +
+        "outlook baru.",
+    );
+  } else if (event.type === "expired" || event.type === "expired-open") {
+    lines.push(`⌛ PLAN KEDALUWARSA — ${head}`);
+    lines.push(
+      event.type === "expired"
+        ? `• Limit ${fmt(event.entry)} tidak terisi sampai masa berlaku plan ` +
+            `habis. Harga sekarang ${fmt(event.price)}.`
+        : `• Masa pantau plan habis saat posisi masih terbuka ` +
+            `(entry ${fmt(event.entry)}, harga ${fmt(event.price)}). ` +
+            "Bot berhenti memantau plan ini.",
+    );
+    lines.push("• Kirim /outlook lagi untuk plan dan alert yang fresh.");
+  } else {
+    lines.push(`🔔 Update plan — ${head}`);
+    lines.push(`• Harga sekarang ${fmt(event.price)}.`);
+  }
+  return lines.join("\n") + disclaimer;
+}
+
+// Durable Object penyimpan plan. Satu instance global; storage SQLite
+// (state.storage) persisten melewati redeploy, jadi alert tidak berulang.
+export class PlanTracker {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async loadPlans() {
+    return (await this.state.storage.get("plans")) || {};
+  }
+
+  async savePlans(plans) {
+    await this.state.storage.put("plans", plans);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const body = request.method === "POST"
+      ? await request.json().catch(() => ({}))
+      : {};
+    const plans = await this.loadPlans();
+
+    if (url.pathname === "/save") {
+      const chatId = String(body.chatId);
+      for (const styleKey of body.replaceStyles || []) {
+        delete plans[`${chatId}:${styleKey}`];
+      }
+      for (const plan of body.plans || []) plans[plan.id] = plan;
+      await this.savePlans(plans);
+      return jsonResponse(200, { ok: true, saved: (body.plans || []).length });
+    }
+    if (url.pathname === "/list") {
+      const chatId = url.searchParams.get("chatId");
+      const list = Object.values(plans)
+        .filter((p) => !chatId || p.chatId === String(chatId))
+        .sort((a, b) => a.issuedAt - b.issuedAt);
+      return jsonResponse(200, { ok: true, plans: list });
+    }
+    if (url.pathname === "/stop") {
+      const chatId = String(body.chatId);
+      let removed = 0;
+      for (const id of Object.keys(plans)) {
+        if (plans[id].chatId === chatId) {
+          delete plans[id];
+          removed++;
+        }
+      }
+      await this.savePlans(plans);
+      return jsonResponse(200, { ok: true, removed });
+    }
+    if (url.pathname === "/count") {
+      return jsonResponse(200, { ok: true, count: Object.keys(plans).length });
+    }
+    if (url.pathname === "/check") {
+      const alerts = [];
+      for (const plan of Object.values(plans)) {
+        const { plan: updated, events, done } = evaluatePlan(
+          plan, body.snapshot, body.nowMs || Date.now(),
+        );
+        for (const event of events) {
+          alerts.push({ chatId: plan.chatId, text: formatAlert(event), event });
+        }
+        if (done) delete plans[plan.id];
+        else plans[plan.id] = updated;
+      }
+      await this.savePlans(plans);
+      return jsonResponse(200, {
+        ok: true, alerts, active: Object.keys(plans).length,
+      });
+    }
+    return jsonResponse(404, { ok: false, error: "not found" });
+  }
+}
+
+function trackerStub(env) {
+  const ns = env.PLAN_TRACKER;
+  if (!ns || typeof ns.idFromName !== "function" || typeof ns.get !== "function") {
+    return null;
+  }
+  return ns.get(ns.idFromName("socialufo-plan-tracker"));
+}
+
+async function trackerCall(env, path, payload = null) {
+  const stub = trackerStub(env);
+  if (!stub) return null;
+  const res = await stub.fetch(`https://plan-tracker${path}`, payload === null
+    ? { method: "GET" }
+    : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || body.ok === false) {
+    throw new Error(`PlanTracker ${path} gagal: ${JSON.stringify(body)}`);
+  }
+  return body;
+}
+
+// Dipanggil Cron Trigger tiap menit. Tanpa plan aktif langsung keluar
+// (tidak fetch harga). Data basi/weekend: tidak ada alert.
+export async function runAlertCheck(env, nowMs = Date.now(), snapshotOverride = null) {
+  if (!trackerStub(env)) return { disabled: true, active: 0, alerts: 0 };
+  const { count } = await trackerCall(env, "/count");
+  if (!count) return { active: 0, alerts: 0 };
+  let snapshot = snapshotOverride;
+  if (!snapshot) {
+    try {
+      snapshot = await fetchLatestPrice(env, nowMs);
+    } catch (err) {
+      console.error("Gagal mengambil harga untuk alert", err);
+      return { active: count, alerts: 0, error: String(err.message || err) };
+    }
+  }
+  if (snapshot.stale) return { active: count, alerts: 0, stale: true };
+  const result = await trackerCall(env, "/check", { snapshot, nowMs });
+  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  let sent = 0;
+  for (const alert of result.alerts) {
+    try {
+      await sendMessage(token, alert.chatId, alert.text, menuKeyboard());
+      sent++;
+    } catch (err) {
+      console.error("Gagal mengirim alert ke grup", err);
+    }
+  }
+  return { active: result.active, alerts: sent };
+}
+
+function formatAlertsList(plans) {
+  if (!plans.length) {
+    return "🔔 Tidak ada plan yang sedang dipantau.\n" +
+      "Kirim /outlook — plan valid akan otomatis dipantau alert entry/TP/SL-nya.";
+  }
+  const stateLabel = {
+    pending: "menunggu entry terisi",
+    filled: "entry terisi, menuju TP1",
+    tp1: "TP1 kena, menuju target berikutnya",
+    tp2: "TP2 kena, menuju target berikutnya",
+    tp3: "TP3 kena, menuju runner",
+  };
+  const lines = ["🔔 Plan yang sedang dipantau:"];
+  for (const plan of plans) {
+    const cfg = STYLES[plan.style];
+    const targets = planTargets(plan)
+      .map((t) => `${t.label} ${fmt(t.price)}`)
+      .join(" • ");
+    lines.push(
+      `${cfg.icon} ${cfg.label} ${plan.direction === "BUY" ? "🟢" : "🔴"} ` +
+        `${plan.direction} — ${stateLabel[plan.state] || plan.state}`,
+    );
+    lines.push(
+      `  Limit ${fmt(plan.entry)} • SL ${fmt(plan.stopLoss)} • ${targets}`,
+    );
+    lines.push(
+      `  Berlaku sampai ${fmtWita(plan.expiresAt, true)} WITA` +
+        (plan.zone ? ` • ${plan.zone}` : ""),
+    );
+  }
+  lines.push("Ketik /stopalerts untuk berhenti memantau semua plan.");
+  return lines.join("\n");
+}
+
+async function sendAlertsList(env, chatId) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!trackerStub(env)) {
+    await sendMessage(
+      token, chatId,
+      "🔔 Alert otomatis belum aktif di hosting ini (penyimpanan plan " +
+        "belum tersedia). Deploy lewat Wrangler/Workers Builds supaya " +
+        "binding PLAN_TRACKER + cron terpasang.",
+      menuKeyboard(),
+    );
+    return;
+  }
+  try {
+    const { plans } = await trackerCall(
+      env, `/list?chatId=${encodeURIComponent(chatId)}`,
+    );
+    await sendMessage(token, chatId, formatAlertsList(plans), menuKeyboard());
+  } catch (err) {
+    console.error("Gagal membaca daftar alert", err);
+    await sendMessage(token, chatId, "Maaf, daftar plan lagi tidak bisa dibaca. Coba lagi ya.", menuKeyboard());
+  }
+}
+
+async function stopAlerts(env, chatId) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!trackerStub(env)) {
+    await sendMessage(token, chatId, "🔕 Alert otomatis memang belum aktif di hosting ini.", menuKeyboard());
+    return;
+  }
+  try {
+    const { removed } = await trackerCall(env, "/stop", { chatId: String(chatId) });
+    await sendMessage(
+      token, chatId,
+      removed
+        ? `🔕 Pemantauan dihentikan untuk ${removed} plan. ` +
+            "Kirim /outlook lagi kalau mau alert aktif kembali."
+        : "🔕 Tidak ada plan yang sedang dipantau.",
+      menuKeyboard(),
+    );
+  } catch (err) {
+    console.error("Gagal menghentikan alert", err);
+    await sendMessage(token, chatId, "Maaf, pemantauan lagi tidak bisa dihentikan. Coba lagi ya.", menuKeyboard());
+  }
+}
+
 async function sendOutlook(env, chatId, styleFilter = null) {
   const token = env.TELEGRAM_BOT_TOKEN;
   await sendMessage(token, chatId, "Sebentar, aku ambil data XAUUSD dan analisis dulu… 📈");
   try {
-    await sendMessage(token, chatId, await getOutlookText(env, styleFilter), menuKeyboard());
+    const { candles, source, quote } = await fetchAll(env);
+    const result = analyze(candles, source, quote);
+    const tracked = trackablePlans(result, chatId, styleFilter, result.now);
+    let alertStatus = tracked.status;
+    if (!result.marketClosed) {
+      if (!trackerStub(env)) {
+        alertStatus = tracked.plans.length ? "unavailable" : "none";
+      } else {
+        try {
+          // Outlook terbaru mengganti plan gaya yang sama (termasuk
+          // membatalkan plan lama bila gaya itu sekarang NO TRADE).
+          await trackerCall(env, "/save", {
+            chatId: String(chatId),
+            replaceStyles: tracked.replaceStyles,
+            plans: tracked.plans,
+          });
+        } catch (err) {
+          console.error("Gagal menyimpan plan untuk alert", err);
+          alertStatus = tracked.plans.length ? "unavailable" : "none";
+        }
+      }
+    }
+    await sendMessage(
+      token, chatId,
+      formatOutlook(result, styleFilter, { alertStatus }),
+      menuKeyboard(),
+    );
   } catch (err) {
     console.error("Gagal membuat outlook XAUUSD", err);
     await sendMessage(
@@ -1652,7 +2336,8 @@ export async function handleUpdate(update, env) {
     // Hanya tombol dari menu bot ini yang diproses; callback lain diam saja.
     const knownCallback =
       data === "outlook" || data === "about" || data === "help" ||
-      data === "ping" || (style !== null && Boolean(STYLES[style]));
+      data === "ping" || data === "alerts" ||
+      (style !== null && Boolean(STYLES[style]));
     // Hentikan animasi loading di tombol Telegram.
     try {
       await telegramCall(token, "answerCallbackQuery", { callback_query_id: callback.id });
@@ -1667,6 +2352,8 @@ export async function handleUpdate(update, env) {
         await sendOutlook(env, chatId);
       } else if (style !== null) {
         await sendOutlook(env, chatId, style);
+      } else if (data === "alerts") {
+        await sendAlertsList(env, chatId);
       } else {
         const built = buildCallbackReply(data);
         if (built) await sendMessage(token, chatId, built[0], built[1]);
@@ -1702,6 +2389,14 @@ export async function handleUpdate(update, env) {
   }
   if (styleCommands[command]) {
     await sendOutlook(env, chatId, styleCommands[command]);
+    return;
+  }
+  if (command === "/alerts") {
+    await sendAlertsList(env, chatId);
+    return;
+  }
+  if (command === "/stopalerts") {
+    await stopAlerts(env, chatId);
     return;
   }
   const built = buildReply(
@@ -1747,6 +2442,18 @@ function setupPage(status, message) {
 }
 
 export default {
+  // Cron Trigger tiap menit: cek plan aktif, kirim alert entry/TP/SL.
+  async scheduled(event, env, ctx) {
+    const work = runAlertCheck(
+      env, (event && event.scheduledTime) || Date.now(),
+    ).catch((err) => console.error("Gagal menjalankan cek alert", err));
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(work);
+    } else {
+      await work;
+    }
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;

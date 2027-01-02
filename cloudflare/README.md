@@ -11,7 +11,35 @@ BOS/CHoCH, likuiditas (EQH/EQL, PDH/PDL, sweep), displacement, FVG, order
 block/zona SnD, premium/discount, killzone ICT, dan trade plan lengkap
 entry/zona entry, SL, TP1/TP2/TP3 beserta RR tiap TP. Filter ketat:
 **TP2 wajib RR minimal 1:2**, kalau tidak ada target likuiditas sejauh itu
-statusnya **NO TRADE**. Ada juga `/lot <balance> <risiko%> <entry> <sl>`.
+statusnya **NO TRADE**. Ada juga `/lot <balance> <risiko%> <entry> <sl>`,
+`/scalping` `/intraday` `/swing` untuk outlook per gaya trading, dan bot
+hanya merespons perintahnya sendiri di grup Social UFO (anti-spam).
+
+## Alert otomatis entry/TP/SL
+
+Setiap plan valid dari `/outlook` (atau `/scalping` `/intraday` `/swing`)
+otomatis dipantau. Bot mengecek harga tiap menit lewat Cron Trigger dan
+mengirim alert ke grup **sekali per kejadian**:
+
+- ✅ entry limit terisi
+- 🎯 TP1 / TP2 / TP3 / Runner kena (beserta RR terealisasi dan target
+  tersisa; gap menembus beberapa TP digabung jadi satu alert)
+- 🛑 SL kena (atau SL/BE bila TP1 sudah kena sebelumnya)
+- ❌ plan batal sebelum entry (harga gap melewati entry + SL sekaligus)
+- ⌛ plan kedaluwarsa (scalping 4 jam, intraday 24 jam, swing 7 hari)
+
+Outlook baru mengganti plan lama untuk gaya yang sama. `/alerts` menampilkan
+plan yang sedang dipantau, `/stopalerts` menghentikan pemantauan. Saat
+market tutup/weekend (data basi) alert tidak dipicu, dan plan dari outlook
+saat market tutup tidak disimpan — kirim `/outlook` lagi setelah market
+buka dan zona direvalidasi.
+
+Plan disimpan di Durable Object SQLite (`PLAN_TRACKER`) dan cron diatur di
+`wrangler.toml`. Keduanya termasuk **plan gratis Cloudflare, tanpa kartu,
+tanpa setting tambahan** — asal deploy-nya lewat Wrangler atau Workers
+Builds dari repo ini, karena paste kode di dashboard saja tidak memasang
+cron/binding. Bila binding tidak ada, outlook tetap jalan normal dan bot
+menulis di footer bahwa alert belum bisa diaktifkan.
 
 ## Cara deploy (dari HP/browser, tanpa install apa pun)
 
@@ -34,6 +62,12 @@ statusnya **NO TRADE**. Ada juga `/lot <balance> <risiko%> <entry> <sl>`.
    Kalau muncul "Webhook aktif!", selesai.
 6. Buka bot kamu di Telegram, kirim `/start`, lalu `/outlook`.
 
+> Untuk alert otomatis, deploy lewat **Workers Builds** (hubungkan repo ini
+> di Settings → Builds, deploy command `cd cloudflare && npx wrangler
+> deploy`) atau CLI Wrangler di bawah, supaya Cron Trigger dan binding
+> Durable Object dari `wrangler.toml` ikut terpasang. Tidak ada setting
+> tambahan yang perlu diisi manual.
+
 > Catatan: webhook dan mode polling (versi Python `bot.py`) tidak bisa jalan
 > bersamaan untuk bot yang sama. Mengaktifkan webhook di sini otomatis
 > mengambil alih dari hosting sebelumnya. Jangan pernah kirim token/secret
@@ -52,15 +86,21 @@ statusnya **NO TRADE**. Ada juga `/lot <balance> <risiko%> <entry> <sl>`.
 ## Batas gratis Cloudflare Workers (jujur-jujuran)
 
 - **100.000 request/hari** — jauh lebih dari cukup untuk bot pribadi.
+  Cron alert jalan 1.440 kali/hari dan hanya fetch harga bila ada plan
+  aktif, jadi pemakaiannya kecil.
 - **CPU 10 ms per request** di plan gratis. Waktu menunggu fetch data tidak
   dihitung sebagai CPU, dan analisis outlook di file ini terukur jauh di
   bawah 10 ms (lihat timing di `test_worker.mjs`), jadi aman. Bila suatu
   saat limit terlampaui, request itu gagal (error 1102) tapi tidak ada
   tagihan — plan gratis tidak pernah menagih.
-- Tidak ada outlook otomatis terjadwal di versi ini (itu fitur mode polling
-  Python). Outlook dibuat saat kamu ketik `/outlook` atau tap tombolnya.
+- Durable Object SQLite termasuk plan gratis (kuota request/storage harian
+  jauh di atas kebutuhan satu grup). State plan persisten melewati
+  redeploy, jadi alert tidak terkirim dua kali.
+- Outlook dibuat saat kamu ketik `/outlook` atau tap tombolnya; yang
+  otomatis terjadwal hanya pengecekan alert entry/TP/SL tiap menit.
 - Data candle di-cache 45 detik per isolate Worker, jadi outlook beruntun
-  dalam waktu singkat bisa memakai data yang sama persis.
+  dalam waktu singkat bisa memakai data yang sama persis. Harga alert
+  di-cache 20 detik.
 
 ## Alternatif deploy pakai CLI
 

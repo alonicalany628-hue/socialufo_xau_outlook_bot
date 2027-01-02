@@ -2,6 +2,24 @@
 # Deploy bisa lewat dashboard (paste worker.js) atau CLI: npx wrangler deploy
 # Secrets TIDAK ditulis di sini; isi lewat dashboard Settings > Variables
 # and Secrets, atau: npx wrangler secret put TELEGRAM_BOT_TOKEN
+#
+# Alert otomatis entry/TP/SL butuh Cron Trigger + Durable Object di bawah,
+# jadi deploy untuk fitur itu harus lewat Wrangler / Workers Builds dari
+# repo ini (paste kode di dashboard saja tidak memasang cron/binding).
+# Keduanya termasuk plan gratis Cloudflare, tanpa kartu.
 name = "socialufo-xau-outlook-bot"
 main = "worker.js"
 compatibility_date = "2026-12-15"
+
+# Cek plan aktif tiap menit (hanya fetch harga bila ada plan yang dipantau).
+[triggers]
+crons = ["* * * * *"]
+
+# Penyimpanan plan persisten (SQLite-backed Durable Object, gratis).
+[[durable_objects.bindings]]
+name = "PLAN_TRACKER"
+class_name = "PlanTracker"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PlanTracker"]
